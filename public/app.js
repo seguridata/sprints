@@ -145,6 +145,20 @@ function openAccountMenu() {
   openModal('Mi cuenta', `
     <p><strong>${esc(me.name)}</strong> · ${esc(me.email)} · <span class="pill ${isAdmin() ? 'good' : ''}">${isAdmin() ? 'Administrador' : 'Miembro'}</span></p>
     <p class="muted small">${profile?.id ? `Ligada a <strong>${esc(memberName(profile.id))}</strong> del Equipo.` : 'Tu cuenta no está ligada a una persona del Equipo, así que no tienes "Mis tareas". Un administrador puede ligarla en Usuarios.'}</p>
+    <div class="card gh-card">
+      <h3 style="margin-top:0">${GH_ICON} GitHub</h3>
+      ${me.github?.login ? `
+        <div class="row">${me.github.avatar ? `<img src="${esc(me.github.avatar)}" alt="" width="28" height="28" style="border-radius:50%">` : ''}
+          <span>Conectado como <a href="https://github.com/${esc(me.github.login)}" target="_blank" rel="noopener"><strong>${esc(me.github.login)}</strong></a></span>
+          <span class="spacer"></span>
+          <a class="btn small" href="/api/github-auth?action=start">Volver a conectar</a>
+          <button type="button" class="btn small danger" id="ghDisconnect">Desconectar</button></div>
+        <p class="muted small" style="margin-bottom:0">Con esta cuenta puedes ligar tus repositorios a los proyectos, y los issues que te asignen en el portal te llegan en GitHub.</p>`
+      : githubCfg.oauth ? `
+        <p class="muted small">Conecta tu cuenta para ligar tus repositorios a los proyectos. Cada tarea se vuelve un issue y lo que hagas en GitHub (cerrar issues, PRs, commits con #número) actualiza el tablero.</p>
+        <a class="btn primary" href="/api/github-auth?action=start">${GH_ICON} Conectar con GitHub</a>`
+      : `<p class="muted small" style="margin-bottom:0">El administrador aún no configura la app de GitHub en el servidor (GITHUB_CLIENT_ID y GITHUB_CLIENT_SECRET).</p>`}
+    </div>
     ${authMode === 'google' ? `<p class="muted small">Entras con tu cuenta de Google @${esc(authDomain)}; la contraseña se administra en Google.</p>
     <div class="row"><span class="spacer"></span><button type="button" class="btn danger" id="logoutBtn">Cerrar sesión</button></div>` : `
     <form id="pwForm" class="grid">
@@ -157,6 +171,12 @@ function openAccountMenu() {
       <div class="row"><button type="button" class="btn danger" id="logoutBtn">Cerrar sesión</button><span class="spacer"></span><button class="btn primary" type="submit">Cambiar contraseña</button></div>
     </form>`}`, (el) => {
     $('#logoutBtn', el).onclick = async () => { await postAuth({ action: 'logout' }); location.reload(); };
+    $('#ghDisconnect', el)?.addEventListener('click', async () => {
+      if (!confirm('¿Desconectar tu cuenta de GitHub? Los proyectos que ligaste dejarán de sincronizarse hasta que alguien los vuelva a conectar.')) return;
+      await api('/api/github', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'disconnect-account' }) });
+      closeModal();
+      await load();
+    });
     if (!$('#pwForm', el)) return;
     $('#pwForm', el).onsubmit = async (e) => {
       e.preventDefault();
@@ -172,6 +192,9 @@ function openAccountMenu() {
 }
 
 let storage = 'archivo';
+let githubCfg = { oauth: false, orgToken: false, webhook: false };
+const GH_ICON = "<svg width='16' height='16' viewBox='0 0 16 16' aria-hidden='true' style='vertical-align:-3px'><path fill='currentColor' d='M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z'/></svg>";
+const issueLink = (t) => (t.github?.url ? `<a class="gh-link" href="${esc(t.github.url)}" target="_blank" rel="noopener" title="Abrir el issue en GitHub" onclick="event.stopPropagation()">#${t.github.issue}</a>` : '');
 async function load() {
   const r = await api('/api/state');
   const data = await r.json();
@@ -185,6 +208,8 @@ async function load() {
   document.body.classList.add('ready');
   providers = data.providers || {};
   storage = data.storage || 'archivo';
+  githubCfg = data.github || githubCfg;
+  ui.loadedAt = data.serverTime || null;
   if (!project() && db.projects.length) ui.projectId = db.projects[0].id;
   if (!db.projects.length && ui.view === 'proyecto') ui.view = 'cartera';
   if (!ui.profileApplied) { ui.boardMember = profile.id || ''; ui.chatState = loadChat(aiCfg().provider); }
@@ -204,15 +229,29 @@ function commit({ rerender = true } = {}) {
   recompute();
   if (rerender) render();
   clearTimeout(saveTimer);
+  ui.savePending = true;
   saveTimer = setTimeout(async () => {
-    const r = await api('/api/state', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ db }) });
+    const r = await api('/api/state', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ db, loadedAt: ui.loadedAt }) });
+    ui.savePending = false;
     if (!r.ok) { alert('No se pudo guardar: ' + (await r.text())); return; }
     // El servidor devuelve el historial de actividad actualizado (con autor)
     const j = await r.json().catch(() => ({}));
-    if (Array.isArray(j.activity)) {
-      db.activity = j.activity;
-      if (ui.tab === 'actividad' && ui.view === 'proyecto' && $('#modal').hidden) render();
+    if (j.serverTime) ui.loadedAt = j.serverTime;
+    // Números de issue y estado de la conexión con GitHub que asignó el servidor
+    let ghChanged = false;
+    for (const [pid, g] of Object.entries(j.github || {})) {
+      const proj = db.projects.find((x) => x.id === pid);
+      if (!proj) continue;
+      proj.github = g.project;
+      for (const t of proj.tasks) {
+        const tg = g.tasks[t.id];
+        if (tg && t.github?.issue !== tg.issue) ghChanged = true;
+        if (tg) t.github = tg;
+      }
     }
+    if (Array.isArray(j.activity)) db.activity = j.activity;
+    const typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+    if ((ghChanged || (ui.tab === 'actividad' && ui.view === 'proyecto')) && $('#modal').hidden && !typing) render();
   }, 250);
 }
 
@@ -461,6 +500,108 @@ function genPassword() {
   return [...a].map((b) => w[b % w.length]).join('').match(/.{4}/g).join('-');
 }
 
+// ================= GitHub =================
+function githubCard(p) {
+  const g = p.github;
+  if (!g) {
+    return isAdmin() ? `<div class="card gh-card" style="margin-top:12px"><h2>${GH_ICON} GitHub</h2>
+      <p class="muted small" style="margin:0">Liga este proyecto a un repositorio: cada tarea se vuelve un issue, cada sprint un milestone, y lo que pase en GitHub (cerrar issues, PRs, commits con #número) actualiza el tablero, el burndown y el Gantt.</p>
+      <div class="row" style="margin-top:10px"><button class="btn" data-act="gh-connect">${GH_ICON} Conectar con GitHub</button></div></div>` : '';
+  }
+  const linked = p.tasks.filter((t) => t.github?.issue).length;
+  return `<div class="card gh-card" style="margin-top:12px">
+    <div class="row"><h2 style="margin:0">${GH_ICON} <a href="${esc(g.url || `https://github.com/${g.repo}`)}" target="_blank" rel="noopener">${esc(g.repo)}</a></h2><span class="spacer"></span>
+      <button class="btn small" data-act="gh-sync">Sincronizar ahora</button>
+      <button class="admin-only btn small danger" data-act="gh-disconnect">Desligar</button></div>
+    <div class="small muted" style="margin-top:8px;line-height:1.7">
+      ${linked} de ${p.tasks.length} tareas con issue · ligado por ${esc(g.connectedByLogin || 'un administrador')}${g.connectedAt ? ` el ${S.fmtDate(g.connectedAt)}` : ''}<br>
+      Cambios desde GitHub: ${g.webhook === 'activo' ? '<span class="pill good">automáticos (webhook)</span>' : `<span class="pill warn">con “Sincronizar ahora”</span> <span title="${esc(g.webhook || '')}">ⓘ</span>`}
+      ${g.lastPush ? ` · último envío ${S.fmtDate(g.lastPush, true)}` : ''}${g.lastPull ? ` · última lectura ${S.fmtDate(g.lastPull, true)}` : ''}
+      ${g.pending ? `<br><span class="pill warn">${g.pending} tareas pendientes de enviar</span> — usa “Sincronizar ahora”.` : ''}
+      ${g.lastError ? `<br><span class="pill bad">Error</span> ${esc(g.lastError)}` : ''}
+    </div>
+    <p class="small muted" style="margin-bottom:0">En GitHub: cerrar el issue = Hecho · etiqueta “en progreso”/“en revisión” · un PR que mencione <code>#número</code> pasa la tarea a En revisión y al fusionarse con <code>Closes #número</code> la termina · un commit con <code>#número</code> la pone En progreso.</p>
+  </div>`;
+}
+
+async function githubAction(action, p, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = action === 'sync' ? 'Sincronizando…' : 'Desligando…'; }
+  const r = await api('/api/github', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, projectId: p.id }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) alert(j.error || 'No se pudo completar la operación con GitHub.');
+  else if (action === 'sync') {
+    const pu = j.pulled || {}, ps = j.pushed || {};
+    ui.flash = `GitHub: ${pu.changed || 0} cambios recibidos · ${ps.created || 0} issues creados, ${ps.updated || 0} actualizados${ps.pending ? `, ${ps.pending} pendientes` : ''}.`;
+  }
+  await load();
+  if (ui.flash) { const msg = ui.flash; ui.flash = null; setTimeout(() => alert(msg), 50); }
+}
+
+async function openGithubConnectModal(p) {
+  if (!me.github?.login && !githubCfg.orgToken) {
+    openModal('Conectar con GitHub', `
+      <p>Para ligar un repositorio primero conecta <strong>tu cuenta de GitHub</strong>.</p>
+      ${githubCfg.oauth ? `<a class="btn primary" href="/api/github-auth?action=start">${GH_ICON} Conectar mi cuenta de GitHub</a>`
+        : '<p class="muted small">El administrador aún no configura la app de GitHub en el servidor (GITHUB_CLIENT_ID y GITHUB_CLIENT_SECRET).</p>'}`);
+    return;
+  }
+  openModal('Conectar con GitHub', '<div class="empty">Cargando tus repositorios…</div>');
+  const r = await api('/api/github', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'repos' }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { $('#modalBody').innerHTML = `<p class="login-error" style="text-align:left">${esc(j.error || 'No se pudieron leer tus repositorios.')}</p>`; return; }
+  const slugName = p.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
+  openModal('Conectar con GitHub', `
+    <div class="seg-tabs"><button type="button" class="seg active" data-ghmode="existing">Repositorio existente</button><button type="button" class="seg" data-ghmode="new">Crear repositorio</button></div>
+    <form id="ghForm" class="grid">
+      <div data-ghpane="existing">
+        <label class="field">Buscar<input id="ghSearch" placeholder="nombre del repositorio"></label>
+        <label class="field" style="margin-top:8px">Repositorio<select name="repo" size="8" id="ghRepo" style="font-family:monospace">${j.repos.map((x) => `<option value="${esc(x.fullName)}">${esc(x.fullName)}${x.private ? ' 🔒' : ''}</option>`).join('')}</select></label>
+        ${j.repos.length ? '' : '<p class="muted small">No encontramos repositorios con permiso de escritura en tu cuenta.</p>'}
+      </div>
+      <div data-ghpane="new" hidden>
+        <div class="form-grid">
+          <label class="field">Dueño<select name="owner">${(j.owners || []).map((o) => `<option ${o.toLowerCase() === 'seguridata' ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></label>
+          <label class="field">Nombre del repositorio<input name="name" value="${esc(slugName)}"></label>
+        </div>
+        <p class="muted small">Se crea privado, con README inicial y los issues activados.</p>
+      </div>
+      <p class="muted small">Al conectar se crean los issues de las ${p.tasks.length} tareas, un milestone por sprint y las etiquetas de estado. ${githubCfg.webhook ? 'También se crea un webhook para que los cambios en GitHub lleguen solos.' : 'Sin webhook configurado en el servidor: los cambios de GitHub se traen con “Sincronizar ahora”.'}</p>
+      <p class="login-error" id="ghError" hidden style="text-align:left"></p>
+      <div class="row"><span class="muted small" id="ghStatus"></span><span class="spacer"></span><button class="btn primary" type="submit">Conectar</button></div>
+    </form>`, (el) => {
+    let mode = 'existing';
+    $$('[data-ghmode]', el).forEach((b) => b.addEventListener('click', () => {
+      mode = b.dataset.ghmode;
+      $$('[data-ghmode]', el).forEach((x) => x.classList.toggle('active', x === b));
+      $$('[data-ghpane]', el).forEach((x) => { x.hidden = x.dataset.ghpane !== mode; });
+    }));
+    $('#ghSearch', el).addEventListener('input', (e) => {
+      const q = e.target.value.toLowerCase();
+      $$('#ghRepo option', el).forEach((o) => { o.hidden = !o.value.toLowerCase().includes(q); });
+    });
+    $('#ghForm', el).onsubmit = async (e) => {
+      e.preventDefault();
+      const f = new FormData(e.target);
+      const payload = mode === 'new' ? { create: { owner: f.get('owner'), name: f.get('name') } } : { repo: f.get('repo') };
+      if (mode === 'existing' && !payload.repo) { const er = $('#ghError', el); er.textContent = 'Elige un repositorio.'; er.hidden = false; return; }
+      const btn = e.target.querySelector('button[type=submit]');
+      btn.disabled = true;
+      $('#ghStatus', el).textContent = 'Conectando y creando los issues… puede tardar un minuto.';
+      const res = await api('/api/github', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'connect', projectId: p.id, ...payload }) });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        btn.disabled = false;
+        $('#ghStatus', el).textContent = '';
+        const er = $('#ghError', el); er.textContent = out.error || 'No se pudo conectar.'; er.hidden = false;
+        return;
+      }
+      closeModal();
+      await load();
+      alert(`Listo: ${out.github?.repo}. ${out.pushed?.created || 0} issues creados${out.pulled?.changed ? `, ${out.pulled.changed} importados desde GitHub` : ''}.`);
+    };
+  });
+}
+
 // ================= vista: resumen =================
 function viewResumen(p) {
   const sp = sched.projects[p.id];
@@ -498,6 +639,7 @@ function viewResumen(p) {
     <div class="grid kpis">${kpis.map(([l, v, hnt]) => `<div class="card kpi"><div class="label">${l}</div><div class="value">${v}</div><div class="hint">${hnt}</div></div>`).join('')}</div>
     <div class="row" style="margin-bottom:12px">
       <button class="admin-only btn" data-act="edit-project">Editar proyecto</button>
+      ${p.github ? '' : `<button class="admin-only btn" data-act="gh-connect">${GH_ICON} Conectar con GitHub</button>`}
       <button class="admin-only btn" data-act="baseline" title="Guarda las fechas actuales para medir desviaciones">${p.baseline ? 'Actualizar línea base' : 'Fijar línea base'}</button>
       <button class="admin-only btn" data-act="save-template">Guardar como plantilla</button>
       <button class="btn" data-act="export-csv">Exportar CSV</button>
@@ -528,6 +670,7 @@ function viewResumen(p) {
       <div class="legend"><span><i style="background:var(--s1)"></i>Real</span><span><i style="background:var(--s2)"></i>Pronóstico del plan</span>${p.baseline ? '<span><i style="background:var(--ideal)"></i>Línea base</span>' : ''}</div>
       <div id="release"></div>
     </div>
+    ${githubCard(p)}
     ${p.description ? `<div class="card" style="margin-top:12px"><h2>Descripción</h2><div style="white-space:pre-wrap">${esc(p.description)}</div></div>` : ''}`;
 
   barChart($('#velocity'), {
@@ -568,7 +711,7 @@ function viewTareas(p) {
     const st = sched.tasks[t.id] || {};
     const pert = S.taskEstimate(t, db.settings);
     return `<tr data-id="${t.id}">
-      <td class="muted">${i + 1}</td>
+      <td class="muted" style="white-space:nowrap">${i + 1} ${issueLink(t)}</td>
       <td style="min-width:220px"><input data-f="title" value="${esc(t.title)}" /></td>
       <td style="min-width:110px"><input data-f="phase" value="${esc(t.phase || '')}" list="phases" /></td>
       <td style="width:70px"><input data-f="estimate" type="number" min="0" step="0.5" value="${t.estimate ?? ''}" title="Horas como las haría un equipo sin IA" /></td>
@@ -829,7 +972,7 @@ function card(p, t) {
   const sprint = sched.projects[p.id].sprints[st.sprint];
   const late = t.status !== 'done' && sprint && st.end > sprint.endDay * 1440 + 1439;
   return `<div class="kcard" draggable="true" data-id="${t.id}" style="border-left-color:${memberColor(st.assignee)}">
-    <div class="title">${esc(t.title)}</div>
+    <div class="title">${esc(t.title)} ${issueLink(t)}</div>
     <div class="meta">
       <span>${esc(memberName(st.assignee))}</span>·<span>${h1(est)} h</span>${t.phase ? `·<span>${esc(t.phase)}</span>` : ''}
     </div>
@@ -962,13 +1105,14 @@ function viewEquipo() {
   $('#view').innerHTML = `
     <div class="row" style="margin-bottom:10px"><button class="btn primary" data-act="add-member">+ Persona</button>
     <span class="muted small">Dedicación = % del tiempo disponible para proyectos (p. ej. 50 % si también da soporte). El rol permite asignar tareas automáticamente.</span></div>
-    <div class="table-wrap"><table class="data" id="teamTable"><thead><tr><th></th><th>Nombre</th><th>Rol</th><th>Dedicación %</th><th class="num">Horas pendientes</th><th>Libre a partir de</th><th></th></tr></thead><tbody>
+    <div class="table-wrap"><table class="data" id="teamTable"><thead><tr><th></th><th>Nombre</th><th>Rol</th><th title="Para asignarle sus issues en GitHub">Usuario GitHub</th><th>Dedicación %</th><th class="num">Horas pendientes</th><th>Libre a partir de</th><th></th></tr></thead><tbody>
     ${db.team.map((m) => {
       const ends = Object.values(sched.tasks).filter((x) => x.assignee === m.id).map((x) => x.end);
       const free = ends.length ? Math.max(...ends) : null;
       return `<tr data-id="${m.id}"><td><span class="dot" style="background:${memberColor(m.id)}"></span></td>
       <td><input data-f="name" value="${esc(m.name)}" /></td>
       <td><input data-f="role" value="${esc(m.role || '')}" list="roles" /></td>
+      <td style="width:150px"><input data-f="github" value="${esc(m.github || '')}" placeholder="usuario" /></td>
       <td style="width:110px"><input data-f="allocation" type="number" min="5" max="100" step="5" value="${Math.round((Number(m.allocation) || 1) * 100)}" /></td>
       <td class="num">${h1(pendingBy[m.id] || 0)}</td>
       <td>${free && free > sched.now ? S.fmtDate(free, true) : 'Disponible'}</td>
@@ -1296,6 +1440,7 @@ function openTaskModal(p, id) {
       </div>
       <label class="field">Depende de<select name="deps" multiple size="5">${p.tasks.filter((x) => x.id !== id).map((x) => `<option value="${x.id}" ${t.deps?.includes(x.id) ? 'selected' : ''}>${esc(x.title)}</option>`).join('')}</select></label>
       <label class="field">Descripción / notas<textarea name="description" rows="3">${esc(t.description || '')}</textarea></label>
+      ${t.github?.url ? `<div class="small">${GH_ICON} <a href="${esc(t.github.url)}" target="_blank" rel="noopener">Issue #${t.github.issue} en ${esc(p.github?.repo || 'GitHub')}</a></div>` : ''}
       <div class="muted small">Plan: ${S.fmtDate(st.start, true)} → ${S.fmtDate(st.end, true)}${t.startedAt ? ` · Inició ${S.fmtDate(t.startedAt, true)}` : ''}${t.doneAt ? ` · Terminó ${S.fmtDate(t.doneAt, true)}` : ''}</div>
       <datalist id="roles2"><option value="Desarrollo"><option value="QA"><option value="Diseño"><option value="Análisis"><option value="Gestión"></datalist>
       <div class="row"><button type="button" class="btn danger" id="delTask">Eliminar</button><span class="spacer"></span><button class="btn primary" type="submit">Guardar</button></div>
@@ -1430,6 +1575,11 @@ document.addEventListener('click', (e) => {
     }
     case 'ai-settings': e.preventDefault(); openAiSettings(); break;
     case 'profile': e.preventDefault(); openAccountMenu(); break;
+    case 'gh-connect': openGithubConnectModal(p); break;
+    case 'gh-sync': githubAction('sync', p, a); break;
+    case 'gh-disconnect':
+      if (confirm(`¿Desligar "${p.name}" de ${p.github?.repo}? Los issues se quedan en GitHub, pero ya no se sincronizarán.`)) githubAction('disconnect', p, a);
+      break;
     case 'logout': e.preventDefault(); postAuth({ action: 'logout' }).then(() => location.reload()); break;
     case 'ai-add': {
       const name = prompt('Nombre del tipo de trabajo (debe coincidir con el rol o la fase de las tareas):');
@@ -1844,4 +1994,20 @@ $('#btnAiSettings').onclick = openAiSettings;
 
 // Recalcular "hoy" cada 5 minutos
 setInterval(() => { if (db && $('#modal').hidden) { recompute(); render(); } }, 5 * 60 * 1000);
+// Si hay proyectos ligados a GitHub, se traen los cambios cada minuto (sin interrumpir a quien está escribiendo)
+setInterval(() => {
+  if (!db || document.hidden || !$('#modal').hidden || ui.savePending || ui.sending) return;
+  if (!db.projects.some((x) => x.github)) return;
+  const el = document.activeElement;
+  if (el && /INPUT|TEXTAREA|SELECT/.test(el.tagName)) return;
+  load().catch(() => {});
+}, 60 * 1000);
+(() => {
+  const q = new URLSearchParams(location.search);
+  const ok = q.get('github');
+  const err = q.get('github_error');
+  if (!ok && !err) return;
+  history.replaceState(null, '', location.pathname);
+  setTimeout(() => alert(err ? `GitHub: ${err}` : 'Tu cuenta de GitHub quedó conectada. Ya puedes ligar repositorios a los proyectos.'), 800);
+})();
 (async () => { await showLogin(); await load(); })();

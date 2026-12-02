@@ -57,6 +57,33 @@ Cada persona entra con **su correo y su contraseña**. Las contraseñas se guard
 - **Privacidad entre proyectos:** el servidor solo envía los proyectos que puedes ver y rechaza cambios fuera de tu rol. De los proyectos sin acceso solo llega la carga de trabajo, sin nombres ni descripciones, para que las fechas de las personas compartidas salgan correctas.
 - **En tu navegador** quedan tu API key propia y tu historial del chat, separados por cuenta.
 
+## Proyectos conectados a GitHub
+
+Cada persona conecta **su cuenta de GitHub** en **Mi cuenta → Conectar con GitHub**. Su token se guarda cifrado (AES-256-GCM) en el servidor y nunca se envía al navegador. Un administrador liga cada proyecto a un repositorio (uno existente o uno nuevo, privado) desde el **Resumen** del proyecto.
+
+**Portal → GitHub** (al guardar, o cuando el agente hace cambios):
+- Cada tarea es un **issue**, con la estimación, la fase, el rol y las dependencias (`#n`).
+- Cada sprint es un **milestone** con su fecha de fin.
+- El estado se refleja así: *En progreso* y *En revisión* son etiquetas, y *Hecho* cierra el issue.
+- Las tareas eliminadas cierran su issue como *no planeado*.
+- El issue se asigna a la cuenta de GitHub de la persona responsable: la de su cuenta conectada, o la del campo "Usuario GitHub" en **Equipo**.
+
+**GitHub → Portal** (por webhook al instante, o con **Sincronizar ahora**):
+- Cerrar o reabrir un issue cambia la tarea a *Hecho* o *Por hacer*; las etiquetas "en progreso" y "en revisión" la mueven a esos estados.
+- Un commit que menciona `#n` pasa la tarea a *En progreso*.
+- Un PR que menciona `#n` la pasa a *En revisión*; al fusionarse con `Closes #n` queda en *Hecho*.
+- Los issues creados directamente en GitHub se vuelven tareas nuevas.
+- La actividad se firma como "GitHub · usuario". Si GitHub cambió una tarea después de que abriste la página, tu siguiente guardado no la pisa.
+
+**Configurar (una sola vez):**
+1. **Crear la OAuth App:** en la organización de GitHub, *Settings → Developer settings → OAuth Apps → New OAuth App*.
+   - *Homepage URL:* `https://sprints-rho.vercel.app`
+   - *Authorization callback URL:* `https://sprints-rho.vercel.app/api/github-auth`
+2. **Copiar las credenciales:** el *Client ID* y un *Client secret* nuevo van a `GITHUB_CLIENT_ID` y `GITHUB_CLIENT_SECRET` en Vercel.
+3. **Webhook:** en Vercel agrega `GITHUB_WEBHOOK_SECRET` (un valor aleatorio largo) y `APP_URL=https://sprints-rho.vercel.app`. Al ligar un proyecto, el portal crea el webhook del repo.
+4. **Permitir la app en la organización:** si la organización restringe apps de terceros, un *owner* debe aprobarla en *Settings → Third-party access*.
+5. **Publicar:** haz Redeploy.
+
 ## Cómo calcula los tiempos
 
 - **Horario:** lunes a jueves 9:00–18:30 con 1 h de comida (14:00–15:00) = 8.5 h. Viernes 9:00–15:00 = 6 h. **Total: 40 h/semana.** Se puede cambiar en *Calendario y configuración*.
@@ -128,6 +155,8 @@ El proyecto ya está preparado: la interfaz se sirve como sitio estático y `/ap
 | `SESSION_SECRET` | **Obligatoria.** Firma las sesiones. Genera un valor aleatorio largo (ver `.env.example`). |
 | `GOOGLE_CLIENT_ID` y `GOOGLE_CLIENT_SECRET` | Acceso con Google, solo @seguridata.com (recomendado). |
 | `ADMIN_EMAILS` | Correos que entran como administradores, separados por comas. |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | OAuth App de GitHub para que cada persona conecte su cuenta. |
+| `GITHUB_WEBHOOK_SECRET` y `APP_URL` | Webhook para recibir al instante los cambios de GitHub. |
 | `SETUP_CODE` (o `APP_PASSWORD`) | Solo sin Google: código para crear la primera cuenta de administrador. |
 | `ANTHROPIC_API_KEY` y/o `OPENAI_API_KEY` | Llaves del servidor (opcionales si cada usuario usa la suya). |
 | `ANTHROPIC_WORKSPACE_ID` | Solo si la llave de Claude empieza con `sk-ant-usr-`. |

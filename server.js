@@ -16,6 +16,12 @@ import {
 } from './lib/auth.js';
 import { uid } from './lib/scheduler.js';
 import { googleEnabled, allowedDomain, startUrl, finishLogin, adminEmails, STATE_COOKIE } from './lib/google.js';
+import {
+  githubOAuthReady, githubConfigured, webhookReady, oauthStartUrl, oauthExchange, encryptToken, userToken,
+  listRepos, listOwners, createRepo, ensureWebhook, verifySignature, gh, pushProject, pushLinked, pullProject,
+  applyWebhookEvent,
+} from './lib/github.js';
+import { canSeeProject } from './lib/auth.js';
 import { parseCookies } from './lib/auth.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -84,6 +90,145 @@ function setupCodeOk(code) {
   const a = crypto.createHash('sha256').update(String(code || '')).digest();
   const b = crypto.createHash('sha256').update(expected).digest();
   return crypto.timingSafeEqual(a, b);
+}
+
+// Cuerpo crudo (necesario para validar la firma de los webhooks de GitHub)
+function readRaw(req, limit = 5 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('Demasiado grande')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+const publicBase = (req) => {
+  if (process.env.APP_URL) return process.env.APP_URL.replace(/\/$/, '');
+  const proto = req.headers['x-forwarded-proto'] || (process.env.VERCEL ? 'https' : 'http');
+  return `${proto}://${req.headers['x-forwarded-host'] || req.headers.host}`;
+};
+const GH_STATE = 'sprints_gh_state';
+const ghStateCookie = (value, req) => {
+  const secure = req.headers['x-forwarded-proto'] === 'https' || process.env.VERCEL ? '; Secure' : '';
+  return `${GH_STATE}=${value || ''}; Path=/api/github-auth; HttpOnly; SameSite=Lax; Max-Age=${value ? 600 : 0}${secure}`;
+};
+
+// Conectar la cuenta de GitHub de la persona (OAuth): inicio y regreso
+async function handleGithubAuth(req, res, url) {
+  const db = await loadDb();
+  const me = userFromRequest(req, db);
+  const back = (q) => redirectWithCookies(res, `/?${q}`, [ghStateCookie(null, req)]);
+  if (!me) return back('github_error=' + encodeURIComponent('Inicia sesión en el portal primero.'));
+  if (!githubOAuthReady()) return back('github_error=' + encodeURIComponent('El servidor no tiene configurada la app de GitHub (GITHUB_CLIENT_ID y GITHUB_CLIENT_SECRET).'));
+  const redirectUri = `${publicBase(req)}/api/github-auth`;
+  const q = url.searchParams;
+  if (q.get('action') === 'start') {
+    const state = crypto.randomBytes(24).toString('base64url');
+    return redirectWithCookies(res, oauthStartUrl(redirectUri, state), [ghStateCookie(state, req)]);
+  }
+  if (q.get('error')) return back('github_error=' + encodeURIComponent(q.get('error') === 'access_denied' ? 'Cancelaste la conexión con GitHub.' : q.get('error_description') || q.get('error')));
+  if (!q.get('state') || q.get('state') !== parseCookies(req.headers.cookie)[GH_STATE]) return back('github_error=' + encodeURIComponent('La conexión expiró. Intenta de nuevo.'));
+  try {
+    const g = await oauthExchange(q.get('code'), redirectUri);
+    me.github = { login: g.login, name: g.name, avatar: g.avatar, scopes: g.scopes, token: encryptToken(g.token), connectedAt: serverNow() };
+    // La persona del Equipo ligada a esta cuenta recibe su usuario de GitHub (para asignarle issues)
+    const member = db.team.find((m) => m.id === me.memberId);
+    if (member) member.github = g.login;
+    db.activity = appendActivity(db.activity, [{ id: uid('a'), at: serverNow(), author: me.name, projectId: null, projectName: null, text: `conectó su cuenta de GitHub (${g.login})` }]);
+    await saveDb(db);
+    return back('github=conectado');
+  } catch (err) {
+    return back('github_error=' + encodeURIComponent(err.message));
+  }
+}
+
+// Webhook de GitHub: issues, pull requests y pushes de los repos ligados
+async function handleGithubWebhook(req, res) {
+  const raw = await readRaw(req);
+  if (!verifySignature(raw, req.headers['x-hub-signature-256'])) return send(res, 401, { error: 'Firma inválida' });
+  const event = req.headers['x-github-event'];
+  if (event === 'ping') return send(res, 200, { ok: true, pong: true });
+  const payload = JSON.parse(raw.toString('utf8') || '{}');
+  const db = await loadDb();
+  const before = structuredClone(db);
+  const { project, changed } = applyWebhookEvent(db, event, payload);
+  if (!project || !changed) return send(res, 200, { ok: true, changed: false });
+  db.activity = appendActivity(db.activity, diffActivity(before, db, `GitHub · ${payload.sender?.login || 'alguien'}`, serverNow()));
+  await saveDb(db);
+  return send(res, 200, { ok: true, changed: true });
+}
+
+// /api/github: repos de la persona, ligar/desligar proyectos y sincronizar
+async function handleGithub(req, res, me, db) {
+  const body = req.method === 'POST' ? await readBody(req) : {};
+  const action = body.action || 'status';
+  const token = userToken(me) || process.env.GITHUB_TOKEN || null;
+  const project = body.projectId ? db.projects.find((p) => p.id === body.projectId && canSeeProject(me, p)) : null;
+  const before = structuredClone(db);
+  const finish = async (extra = {}) => {
+    db.activity = appendActivity(db.activity, diffActivity(before, db, me.name, serverNow()));
+    await saveDb(db);
+    return send(res, 200, { ok: true, github: project?.github || null, ...extra });
+  };
+  switch (action) {
+    case 'status':
+      return send(res, 200, { oauth: githubOAuthReady(), orgToken: Boolean(process.env.GITHUB_TOKEN), webhook: webhookReady(), connected: Boolean(userToken(me)), login: me.github?.login || null });
+    case 'repos': {
+      if (!token) return send(res, 400, { error: 'Conecta tu cuenta de GitHub en "Mi cuenta" primero.' });
+      const [repos, owners] = await Promise.all([listRepos(token), listOwners(token).catch(() => [])]);
+      return send(res, 200, { repos, owners });
+    }
+    case 'disconnect-account': {
+      delete me.github;
+      return finish();
+    }
+    case 'connect': {
+      if (!isAdmin(me)) return send(res, 403, { error: 'Solo un administrador puede ligar proyectos a GitHub.' });
+      if (!project) return send(res, 404, { error: 'Proyecto no encontrado.' });
+      if (!userToken(me) && !process.env.GITHUB_TOKEN) return send(res, 400, { error: 'Conecta tu cuenta de GitHub en "Mi cuenta" primero.' });
+      let repo = String(body.repo || '').trim();
+      let repoUrl = null;
+      if (body.create) {
+        const name = String(body.create.name || '').trim().replace(/[^\w.-]+/g, '-').slice(0, 90);
+        if (!name) return send(res, 400, { error: 'Escribe el nombre del repositorio.' });
+        const r = await createRepo(token, body.create.owner, name, project.description || project.name);
+        repo = r.fullName;
+        repoUrl = r.url;
+      }
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return send(res, 400, { error: 'Elige un repositorio.' });
+      const info = await gh(`/repos/${repo}`, { token });
+      if (info.permissions && !info.permissions.push) return send(res, 403, { error: 'Tu cuenta de GitHub no tiene permiso de escritura en ese repositorio.' });
+      if (!info.has_issues) await gh(`/repos/${repo}`, { method: 'PATCH', token, body: { has_issues: true } }).catch(() => {});
+      project.github = { repo: info.full_name, url: repoUrl || info.html_url, connectedBy: me.id, connectedByLogin: me.github?.login || null, connectedAt: serverNow(), milestones: {} };
+      const hook = await ensureWebhook(info.full_name, token).catch((err) => ({ skipped: `No se pudo crear el webhook: ${err.message}` }));
+      project.github.webhook = hook.id ? 'activo' : hook.skipped;
+      const pulled = await pullProject(db, project);   // importa issues que ya existían en el repo
+      const pushed = await pushProject(db, project, { limit: 200 }); // crea issues y milestones de las tareas
+      return finish({ pulled, pushed });
+    }
+    case 'sync': {
+      if (!project?.github?.repo) return send(res, 404, { error: 'El proyecto no está ligado a GitHub.' });
+      try {
+        const pulled = await pullProject(db, project);
+        const pushed = await pushProject(db, project, { limit: 100 });
+        return finish({ pulled, pushed });
+      } catch (err) {
+        project.github.lastError = `${serverNow()} · ${err.message}`;
+        await saveDb(db);
+        return send(res, 502, { error: err.message });
+      }
+    }
+    case 'disconnect': {
+      if (!isAdmin(me)) return send(res, 403, { error: 'Solo un administrador puede desligar proyectos.' });
+      if (!project?.github) return send(res, 404, { error: 'El proyecto no está ligado a GitHub.' });
+      delete project.github;
+      for (const t of project.tasks) delete t.github;
+      return finish();
+    }
+    default:
+      return send(res, 400, { error: 'Acción desconocida' });
+  }
 }
 
 function redirectWithCookies(res, location, cookies) {
@@ -254,24 +399,36 @@ export async function handler(req, res) {
   const url = new URL(req.url, 'http://x');
   try {
     if (url.pathname === '/api/auth') return await handleAuth(req, res, url);
+    if (url.pathname === '/api/github-webhook' && req.method === 'POST') return await handleGithubWebhook(req, res);
+    if (url.pathname === '/api/github-auth') return await handleGithubAuth(req, res, url);
     if (url.pathname.startsWith('/api/')) {
       const db = await loadDb();
       const me = userFromRequest(req, db);
       if (!me) return send(res, 401, { error: 'Inicia sesión.', needsLogin: true, needsSetup: !(db.users || []).length });
 
       if (url.pathname === '/api/users') return await handleUsers(req, res, me, db);
+      if (url.pathname === '/api/github') return await handleGithub(req, res, me, db);
 
       if (url.pathname === '/api/state' && req.method === 'GET') {
-        return send(res, 200, { db: viewFor(db, me), me: publicUser(me), auth: { mode: googleEnabled() ? 'google' : 'password', domain: allowedDomain() }, now: serverNow(), providers: providersInfo(), storage: storageKind() });
+        return send(res, 200, {
+          db: viewFor(db, me), me: { ...publicUser(me), githubConnected: Boolean(userToken(me)) },
+          auth: { mode: googleEnabled() ? 'google' : 'password', domain: allowedDomain() },
+          github: { oauth: githubOAuthReady(), orgToken: Boolean(process.env.GITHUB_TOKEN), webhook: webhookReady() },
+          now: serverNow(), serverTime: new Date().toISOString(), providers: providersInfo(), storage: storageKind(),
+        });
       }
       if (url.pathname === '/api/state' && req.method === 'PUT') {
         const body = await readBody(req);
         if (!body.db || !Array.isArray(body.db.projects)) return send(res, 400, { error: 'Formato inválido' });
         // Se aplica solo lo que el rol permite; la actividad la escribe el servidor con el nombre de la sesión
-        const after = mergeFromUser(db, body.db, me);
+        const after = mergeFromUser(db, body.db, me, typeof body.loadedAt === 'string' ? body.loadedAt : null);
         after.activity = appendActivity(db.activity, diffActivity(db, after, me.name, serverNow()));
+        // Proyectos ligados a GitHub: se reflejan las tareas nuevas o cambiadas como issues
+        if (githubConfigured()) await pushLinked(db, after);
         await saveDb(after);
-        return send(res, 200, { ok: true, activity: viewFor(after, me).activity });
+        const githubState = Object.fromEntries((viewFor(after, me).projects || []).filter((p) => p.github)
+          .map((p) => [p.id, { project: p.github, tasks: Object.fromEntries(p.tasks.filter((t) => t.github).map((t) => [t.id, t.github])) }]));
+        return send(res, 200, { ok: true, activity: viewFor(after, me).activity, github: githubState, serverTime: new Date().toISOString() });
       }
       if (url.pathname === '/api/chat' && req.method === 'POST') {
         const body = await readBody(req);
