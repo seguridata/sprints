@@ -193,3 +193,39 @@ test('el navegador con datos viejos no borra lo que llegó de Genesis', async ()
   assert.ok(merged.projects[0].tasks.every((t) => t.genesis?.id));
   assert.deepEqual(merged.genesis, db.genesis);
 });
+
+test('al ligar un proyecto que ya existía en Genesis no se duplican proyectos ni tarjetas', async () => {
+  const g = fakeGenesis();
+  g.projects.push({ id: 'gp', name: 'CHATBOT DE FIRMAS', stages: STAGES });
+  g.tasks.push({ id: 'gt', projectId: 'gp', title: 'api de firmas', status: 'done', stage: 'development', archived: false });
+  const db = sampleDb();
+  const out = await X.syncArea(db);
+  assert.ifError(out.error);
+  assert.equal(g.projects.length, 1);
+  assert.equal(db.projects.length, 1);
+  assert.equal(db.projects[0].genesis.projectId, 'gp');
+  assert.equal(g.tasks.length, 4, 'la tarjeta existente se liga a "API de firmas"');
+  assert.equal(db.projects[0].tasks.length, 4);
+  assert.equal(db.projects[0].tasks.find((t) => t.id === 't2').status, 'done');
+});
+
+test('key sin permiso para crear proyectos: el proyecto se queda en el portal sin marcar error', async () => {
+  const g = fakeGenesis();
+  const base = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    if ((opts.method || 'GET') === 'POST' && /\/projects$/.test(new URL(url).pathname)) return { ok: false, status: 403, json: async () => ({ error: { message: 'Solo el dueño o un colaborador del workspace puede crear proyectos' } }) };
+    return base(url, opts);
+  };
+  const db = sampleDb();
+  const out = await X.syncArea(db);
+  assert.ifError(out.error);
+  assert.equal(db.genesis.lastError, null);
+  assert.ok(db.genesis.cannotCreateAt);
+  assert.equal(db.projects[0].genesis, undefined);
+  assert.equal(g.tasks.length, 0);
+  // En cuanto existe en Genesis (p. ej. lo comparten), se liga por nombre
+  g.projects.push({ id: 'gp', name: 'CHATBOT DE FIRMAS', stages: STAGES });
+  await X.syncArea(db, { before: structuredClone(db) });
+  assert.equal(db.projects[0].genesis.projectId, 'gp');
+  assert.equal(g.tasks.length, 4);
+});

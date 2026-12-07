@@ -727,7 +727,9 @@ function genesisCard(p) {
       ${genesisCfg.url ? `<a class="btn small" href="${esc(genesisCfg.url)}" target="_blank" rel="noopener">Abrir Genesis</a>` : ''}
       <button class="btn small" data-act="genesis-sync">Sincronizar ahora</button></div>
     <div class="small muted" style="margin-top:8px;line-height:1.7">
-      ${g ? `${linked} de ${p.tasks.length} tareas reflejadas en el Kanban de Genesis` : 'Este proyecto se creará en Genesis en la siguiente sincronización.'}
+      ${g ? `${linked} de ${p.tasks.length} tareas reflejadas en el Kanban de Genesis`
+        : st.cannotCreateAt ? 'Este proyecto no está en Genesis y la API key no tiene permiso para crearlo. Se ligará solo en cuanto exista en Genesis un proyecto con el mismo nombre (o cuando la key sea de una persona dueña o colaboradora del workspace).'
+        : 'Este proyecto se creará en Genesis en la siguiente sincronización.'}
       ${st.lastPull ? ` · última lectura ${S.fmtDate(st.lastPull, true)}` : ''}${g?.lastPush ? ` · último envío ${S.fmtDate(g.lastPush, true)}` : ''}
       ${st.pending ? `<br><span class="pill warn">${st.pending} cambios pendientes de enviar</span> — usa “Sincronizar ahora”.` : ''}
       ${st.lastError ? `<br><span class="pill bad">Error</span> ${esc(st.lastError)}` : ''}
