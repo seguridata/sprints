@@ -199,6 +199,10 @@ label.field input, label.field select, label.field textarea { font: inherit; fon
 
 /* Los miembros no ven los controles de administración (el servidor también los rechaza) */
 body.member .admin-only { display: none !important; }
+body:not(.super) .super-only { display: none !important; }
+.area-chip { display: flex; align-items: center; gap: 6px; margin: -4px 0 10px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; }
+.area-chip select { background: var(--surface); color: inherit; border: 1px solid var(--border); border-radius: 6px; }
+.area-chip select { flex: 1; min-width: 0; font: inherit; padding: 2px 4px; }
 
 [hidden] { display: none !important; }
 

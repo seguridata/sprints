@@ -15,15 +15,29 @@ Herramienta local para planificar proyectos por sprints. Le platicas cada proyec
 | **Cartera** | Todos los proyectos en una línea de tiempo, su prioridad, y un mapa de carga semanal por persona para ver dónde cabe un proyecto nuevo. |
 | **Plantillas** | Proyectos que se repiten (web, integración API, implementación en cliente). Puedes guardar cualquier proyecto como plantilla; usa las horas reales para que la siguiente estimación salga más precisa. |
 
+## Áreas
+
+Cada área de la empresa (Finanzas, Recursos Humanos, …) tiene **su propio espacio**: proyectos, tareas, equipo, plantillas, calendario, actividad y agente. Cada cuenta pertenece a un área y, al entrar, solo ve y modifica los datos de esa área; el agente tampoco puede leer ni cambiar otra área.
+
+- **Administrador general:** crea, renombra y elimina áreas (en **Áreas**), asigna a cada persona su área (en **Usuarios**), puede cambiarse de área con el selector de la izquierda y mover un proyecto de un área a otra.
+- **Administrador del área:** administra todo dentro de su área, incluidos sus usuarios. Puede traer a su área las cuentas que aún no tienen área.
+- **Miembro:** igual que antes, dentro de su área.
+- **Primera entrada:** quien entra por primera vez sin área (p. ej. con su cuenta de Google @seguridata.com) **elige su área** y su puesto, entra directo a ese portal y queda agregado al **Equipo** del área (o ligado a la persona con su mismo nombre que ya estuviera). Solo se elige una vez: si un administrador la saca de su área, ya no ve datos hasta que la asignen.
+- Un área nueva arranca con el calendario, los factores de IA y las plantillas del área abierta; el equipo y los proyectos empiezan vacíos.
+
+**Migración automática:** la primera vez que arranca esta versión, los datos que ya existían (proyectos, equipo, plantillas, calendario y actividad) pasan completos a una primera área llamada `DEFAULT_AREA_NAME` (por defecto **Finanzas**; se puede renombrar después). Además se crean, vacías, las demás áreas de la empresa: **Desarrollo, Ciberseguridad, QA, Innovación, Operaciones, 4B y RH** (con el calendario y las plantillas actuales). La lista se puede cambiar con la variable `AREAS` (nombres separados por comas; la primera recibe los datos existentes). Todas las cuentas quedan en esa área y los administradores existentes pasan a ser **administradores generales**. Antes de migrar se guarda un respaldo intacto en `agente-sprints:db:respaldo-v1` (Redis) o `data/db.v1-respaldo.json` (local).
+
+**Cómo se guarda:** la llave principal (`DB_KEY`, por defecto `agente-sprints:db`) contiene solo usuarios y áreas; cada área vive en su propia llave `agente-sprints:db:area:<id>` (o `data/areas/<id>.json`).
+
 ## Cuentas y permisos
 
 ### Acceso con Google (cuentas @seguridata.com)
 
 Si están configuradas `GOOGLE_CLIENT_ID` y `GOOGLE_CLIENT_SECRET`, la app muestra **"Entrar con Google"** y solo acepta cuentas verificadas del dominio `ALLOWED_DOMAIN` (por defecto `seguridata.com`). El servidor valida el dominio aunque se intente con otra cuenta, y las contraseñas locales se desactivan.
 
-- La primera vez que alguien entra se crea su cuenta como **miembro**: solo ve los proyectos "de todo el equipo" hasta que un administrador lo ligue con su persona del Equipo o lo asigne a proyectos.
-- Los correos de `ADMIN_EMAILS` entran siempre como **administradores**. Si no está configurada, la primera persona que entra queda como administradora.
-- Un administrador puede **dar de alta por adelantado** un correo (con rol y persona) y **desactivar** cuentas para impedirles la entrada.
+- La primera vez que alguien entra se crea su cuenta como **miembro**, elige su área y entra a ese portal (ver **Áreas**). Si un administrador la dio de alta antes, entra directo con el área, el rol y la persona que le pusieron.
+- Los correos de `ADMIN_EMAILS` entran siempre como **administradores generales**. Si no está configurada, la primera persona que entra queda como administradora general.
+- Un administrador puede **dar de alta por adelantado** un correo (con área, rol y persona) y **desactivar** cuentas para impedirles la entrada.
 
 **Configurar Google (una sola vez, la hace quien administre Google Workspace o Google Cloud):**
 1. En https://console.cloud.google.com crea un proyecto (por ejemplo "Agente de Sprints").
@@ -154,7 +168,9 @@ El proyecto ya está preparado: la interfaz se sirve como sitio estático y `/ap
 |---|---|
 | `SESSION_SECRET` | **Obligatoria.** Firma las sesiones. Genera un valor aleatorio largo (ver `.env.example`). |
 | `GOOGLE_CLIENT_ID` y `GOOGLE_CLIENT_SECRET` | Acceso con Google, solo @seguridata.com (recomendado). |
-| `ADMIN_EMAILS` | Correos que entran como administradores, separados por comas. |
+| `ADMIN_EMAILS` | Correos que entran como administradores generales, separados por comas. |
+| `AREAS` | Opcional; áreas que se crean al migrar o instalar, separadas por comas (por defecto Finanzas, Desarrollo, Ciberseguridad, QA, Innovación, Operaciones, 4B, RH). |
+| `DEFAULT_AREA_NAME` | Opcional; nombre del área a la que se migran los datos existentes (por defecto `Finanzas`). |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | OAuth App de GitHub para que cada persona conecte su cuenta. |
 | `GITHUB_WEBHOOK_SECRET` y `APP_URL` | Webhook para recibir al instante los cambios de GitHub. |
 | `SETUP_CODE` (o `APP_PASSWORD`) | Solo sin Google: código para crear la primera cuenta de administrador. |
@@ -200,5 +216,5 @@ El proyecto ya está preparado: la interfaz se sirve como sitio estático y `/ap
   - **Claude:** usa el SDK oficial `@anthropic-ai/sdk`. El modelo predeterminado es `claude-opus-5-5`; en Opus 5.5 se activa el *fallback* del servidor (`fallbacks: "default"`).
   - **ChatGPT:** usa el SDK oficial `openai` (Chat Completions con *function calling*). El modelo predeterminado es `gpt-5.4`.
   - Los modelos predeterminados se cambian con `CLAUDE_MODEL` / `OPENAI_MODEL`, o cada usuario elige el suyo en *Ajustes*.
-- El historial del chat se guarda en el navegador de cada persona, separado por proveedor. El botón "Limpiar" empieza una conversación nueva.
+- El historial del chat se guarda en el navegador de cada persona, separado por proveedor y por área. El botón "Limpiar" empieza una conversación nueva.
 - Los documentos Word (.docx) no se leen directamente: guárdalos como PDF o pega el texto.
