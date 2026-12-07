@@ -21,6 +21,7 @@ import {
   listRepos, listOwners, createRepo, ensureWebhook, verifySignature, gh, pushProject, pushLinked, pullProject,
   applyWebhookEvent,
 } from './lib/github.js';
+import { isGenesisArea, genesisConfigured, genesisAreaName, genesisAppUrl, pullDue, syncArea } from './lib/genesis.js';
 import { canSeeProject } from './lib/auth.js';
 import { parseCookies } from './lib/auth.js';
 
@@ -260,6 +261,20 @@ async function handleGithub(req, res, me, db) {
     default:
       return send(res, 400, { error: 'Acción desconocida' });
   }
+}
+
+// /api/genesis: estado y "Sincronizar ahora" con el portal de innovación (solo en esa área)
+async function handleGenesis(req, res, me, db, area) {
+  if (!isGenesisArea(area)) return send(res, 404, { error: `La conexión con Genesis solo aplica al área ${genesisAreaName()}.` });
+  const body = req.method === 'POST' ? await readBody(req) : {};
+  if ((body.action || 'status') === 'status') return send(res, 200, { genesis: db.genesis || null, url: genesisAppUrl() });
+  if (body.action !== 'sync') return send(res, 400, { error: 'Acción desconocida' });
+  const before = structuredClone(db);
+  const out = await syncArea(db, { before, limit: 200 });
+  db.activity = appendActivity(db.activity, diffActivity(before, db, `Genesis · ${me.name}`, serverNow()));
+  await saveDb(db);
+  if (out.error) return send(res, 502, { error: out.error, genesis: db.genesis });
+  return send(res, 200, { ok: true, ...out, genesis: db.genesis });
 }
 
 function redirectWithCookies(res, location, cookies) {
@@ -610,13 +625,23 @@ export async function handler(req, res) {
       const db = await loadDb(area.id, root);
 
       if (url.pathname === '/api/github') return await handleGithub(req, res, me, db);
+      if (url.pathname === '/api/genesis') return await handleGenesis(req, res, me, db, area);
+      const genesisOn = isGenesisArea(area);
 
       if (url.pathname === '/api/state' && req.method === 'GET') {
+        // Portal de innovación: al abrir se traen los cambios de Genesis (como máximo cada 30 s)
+        if (genesisOn && pullDue(db)) {
+          const before = structuredClone(db);
+          await syncArea(db, { before });
+          db.activity = appendActivity(db.activity, diffActivity(before, db, 'Genesis', serverNow()));
+          await saveDb(db);
+        }
         return send(res, 200, {
           db: viewFor(db, me), me: { ...publicUser(me), githubConnected: Boolean(userToken(me)) },
           area, areas: areasFor(root, me),
           auth: { mode: googleEnabled() ? 'google' : 'password', domain: allowedDomain() },
           github: { oauth: githubOAuthReady(), orgToken: Boolean(process.env.GITHUB_TOKEN), webhook: webhookReady() },
+          genesis: genesisOn ? { url: genesisAppUrl(), state: db.genesis || null } : null,
           now: serverNow(), serverTime: new Date().toISOString(), providers: providersInfo(), storage: storageKind(),
         });
       }
@@ -629,10 +654,25 @@ export async function handler(req, res) {
         after.activity = appendActivity(db.activity, diffActivity(db, after, me.name, serverNow()));
         // Proyectos ligados a GitHub: se reflejan las tareas nuevas o cambiadas como issues
         if (githubConfigured()) await pushLinked(db, after);
+        // Portal de innovación: se traen los cambios de Genesis (si toca) y se envía lo nuevo o cambiado
+        let genesisPulled = false;
+        if (genesisOn) {
+          const due = pullDue(after);
+          const mid = due ? structuredClone(after) : null;
+          const out = await syncArea(after, { before: db, pull: due });
+          if (due) after.activity = appendActivity(after.activity, diffActivity(mid, after, 'Genesis', serverNow()));
+          genesisPulled = Boolean(out.pulled && (out.pulled.changed || out.pulled.imported || out.pulled.projects));
+        }
         await saveDb(after);
         const githubState = Object.fromEntries((viewFor(after, me).projects || []).filter((p) => p.github)
           .map((p) => [p.id, { project: p.github, tasks: Object.fromEntries(p.tasks.filter((t) => t.github).map((t) => [t.id, t.github])) }]));
-        return send(res, 200, { ok: true, activity: viewFor(after, me).activity, github: githubState, serverTime: new Date().toISOString() });
+        const genesisState = genesisOn ? Object.fromEntries((viewFor(after, me).projects || []).filter((p) => p.genesis)
+          .map((p) => [p.id, { project: p.genesis, tasks: Object.fromEntries(p.tasks.filter((t) => t.genesis).map((t) => [t.id, t.genesis])) }])) : null;
+        return send(res, 200, {
+          ok: true, activity: viewFor(after, me).activity, github: githubState,
+          genesis: genesisState, genesisArea: genesisOn ? after.genesis || null : null, reload: genesisPulled,
+          serverTime: new Date().toISOString(),
+        });
       }
       if (url.pathname === '/api/chat' && req.method === 'POST') {
         const body = await readBody(req);

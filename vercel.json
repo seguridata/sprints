@@ -18,6 +18,9 @@
     },
     "api/github-webhook.js": {
       "maxDuration": 30
+    },
+    "api/genesis.js": {
+      "maxDuration": 300
     }
   },
   "headers": [
