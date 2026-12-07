@@ -205,6 +205,7 @@ function openAccountMenu() {
 
 let storage = 'archivo';
 let githubCfg = { oauth: false, orgToken: false, webhook: false };
+let genesisCfg = null; // portal de innovación: conexión con Genesis (solo en esa área)
 const GH_ICON = "<svg width='16' height='16' viewBox='0 0 16 16' aria-hidden='true' style='vertical-align:-3px'><path fill='currentColor' d='M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z'/></svg>";
 const issueLink = (t) => (t.github?.url ? `<a class="gh-link" href="${esc(t.github.url)}" target="_blank" rel="noopener" title="Abrir el issue en GitHub" onclick="event.stopPropagation()">#${t.github.issue}</a>` : '');
 async function load() {
@@ -225,6 +226,7 @@ async function load() {
   providers = data.providers || {};
   storage = data.storage || 'archivo';
   githubCfg = data.github || githubCfg;
+  genesisCfg = data.genesis || null;
   ui.loadedAt = data.serverTime || null;
   if (!project() && db.projects.length) ui.projectId = db.projects[0].id;
   if (!db.projects.length && ui.view === 'proyecto') ui.view = 'cartera';
@@ -306,8 +308,18 @@ function commit({ rerender = true } = {}) {
         if (tg) t.github = tg;
       }
     }
+    // Ids de Genesis que asignó el servidor (portal de innovación)
+    for (const [pid, g] of Object.entries(j.genesis || {})) {
+      const proj = db.projects.find((x) => x.id === pid);
+      if (!proj) continue;
+      proj.genesis = g.project;
+      for (const t of proj.tasks) if (g.tasks[t.id]) t.genesis = g.tasks[t.id];
+    }
+    if (j.genesisArea && genesisCfg) { genesisCfg.state = j.genesisArea; db.genesis = j.genesisArea; }
     if (Array.isArray(j.activity)) db.activity = j.activity;
     const typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+    // Llegaron cambios de Genesis: se recargan los datos (si no estás escribiendo)
+    if (j.reload && $('#modal').hidden && !typing && !ui.savePending) { await load(); return; }
     if ((ghChanged || (ui.tab === 'actividad' && ui.view === 'proyecto')) && $('#modal').hidden && !typing) render();
   }, 250);
 }
@@ -704,6 +716,40 @@ function githubCard(p) {
   </div>`;
 }
 
+// ================= Genesis (portal de innovación) =================
+function genesisCard(p) {
+  if (!genesisCfg) return '';
+  const g = p.genesis;
+  const st = genesisCfg.state || {};
+  const linked = p.tasks.filter((t) => t.genesis?.id && !t.genesis.removed).length;
+  return `<div class="card gh-card" style="margin-top:12px">
+    <div class="row"><h2 style="margin:0">Genesis · portal de innovación</h2><span class="spacer"></span>
+      ${genesisCfg.url ? `<a class="btn small" href="${esc(genesisCfg.url)}" target="_blank" rel="noopener">Abrir Genesis</a>` : ''}
+      <button class="btn small" data-act="genesis-sync">Sincronizar ahora</button></div>
+    <div class="small muted" style="margin-top:8px;line-height:1.7">
+      ${g ? `${linked} de ${p.tasks.length} tareas reflejadas en el Kanban de Genesis` : 'Este proyecto se creará en Genesis en la siguiente sincronización.'}
+      ${st.lastPull ? ` · última lectura ${S.fmtDate(st.lastPull, true)}` : ''}${g?.lastPush ? ` · último envío ${S.fmtDate(g.lastPush, true)}` : ''}
+      ${st.pending ? `<br><span class="pill warn">${st.pending} cambios pendientes de enviar</span> — usa “Sincronizar ahora”.` : ''}
+      ${st.lastError ? `<br><span class="pill bad">Error</span> ${esc(st.lastError)}` : ''}
+    </div>
+    <p class="small muted" style="margin-bottom:0">Todo lo del área se refleja en Genesis y al revés: mover la tarjeta de columna, cambiar título, descripción o fecha límite en Genesis actualiza la tarea aquí. Las tarjetas y proyectos nuevos de Genesis aparecen aquí. “En revisión” se ve en Genesis como “En progreso”.</p>
+  </div>`;
+}
+
+async function genesisSync(btn) {
+  if (btn) { btn.disabled = true; btn.textContent = 'Sincronizando…'; }
+  const r = await api('/api/genesis', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'sync' }) });
+  const j = await r.json().catch(() => ({}));
+  let msg;
+  if (!r.ok) msg = j.error || 'No se pudo sincronizar con Genesis.';
+  else {
+    const pu = j.pulled || {}, ps = j.pushed || {};
+    msg = `Genesis: ${pu.changed || 0} cambios recibidos, ${pu.imported || 0} tarjetas y ${pu.projects || 0} proyectos nuevos · ${ps.created || 0} tarjetas creadas, ${ps.updated || 0} actualizadas${ps.pending ? `, ${ps.pending} pendientes` : ''}.`;
+  }
+  await load();
+  setTimeout(() => alert(msg), 50);
+}
+
 async function githubAction(action, p, btn) {
   if (btn) { btn.disabled = true; btn.textContent = action === 'sync' ? 'Sincronizando…' : 'Desligando…'; }
   const r = await api('/api/github', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, projectId: p.id }) });
@@ -850,6 +896,7 @@ function viewResumen(p) {
       <div class="legend"><span><i style="background:var(--s1)"></i>Real</span><span><i style="background:var(--s2)"></i>Pronóstico del plan</span>${p.baseline ? '<span><i style="background:var(--ideal)"></i>Línea base</span>' : ''}</div>
       <div id="release"></div>
     </div>
+    ${genesisCard(p)}
     ${githubCard(p)}
     ${p.description ? `<div class="card" style="margin-top:12px"><h2>Descripción</h2><div style="white-space:pre-wrap">${esc(p.description)}</div></div>` : ''}`;
 
@@ -1757,6 +1804,7 @@ document.addEventListener('click', (e) => {
     case 'profile': e.preventDefault(); openAccountMenu(); break;
     case 'gh-connect': openGithubConnectModal(p); break;
     case 'gh-sync': githubAction('sync', p, a); break;
+    case 'genesis-sync': genesisSync(a); break;
     case 'gh-disconnect':
       if (confirm(`¿Desligar "${p.name}" de ${p.github?.repo}? Los issues se quedan en GitHub, pero ya no se sincronizarán.`)) githubAction('disconnect', p, a);
       break;

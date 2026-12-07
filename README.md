@@ -98,6 +98,28 @@ Cada persona conecta **su cuenta de GitHub** en **Mi cuenta → Conectar con Git
 4. **Permitir la app en la organización:** si la organización restringe apps de terceros, un *owner* debe aprobarla en *Settings → Third-party access*.
 5. **Publicar:** haz Redeploy.
 
+## Portal de innovación conectado a Genesis
+
+El área **Innovación** se refleja en ambos sentidos en un workspace de **Genesis** (genesis-workspace-controller), usando su API REST. Las demás áreas no se tocan.
+
+**Portal → Genesis** (al guardar, cuando el agente hace cambios y con **Sincronizar ahora**):
+- Cada proyecto del área es un proyecto de Genesis (si ya existe uno con el mismo nombre, se liga a ese) y cada tarea una tarjeta de su Kanban.
+- Columnas: *Por hacer* → To do, *En progreso* y *En revisión* → In progress, *Hecho* → Done.
+- La fase de la tarea se traduce a la fase de Genesis (Análisis/Diseño → Planeación, Desarrollo, QA → Testing, Despliegue/Implementación/Cierre → Despliegue). La fecha límite se envía como *deadline*, y el sprint y las horas estimadas van al pie de la descripción.
+- Una tarea borrada en el portal se **archiva** en Genesis. Un proyecto borrado se queda en Genesis, pero no se vuelve a importar.
+
+**Genesis → Portal** (al abrir el portal, como máximo cada 30 s, antes de cada guardado y con **Sincronizar ahora**):
+- Mover una tarjeta de columna, o cambiar su título, descripción o fecha límite, actualiza la tarea. Una tarea *En revisión* se queda así mientras la tarjeta siga en *In progress*.
+- Las tarjetas y los proyectos creados en Genesis se vuelven tareas y proyectos nuevos del área.
+- Si una tarjeta se archiva o se borra en Genesis, la tarea se queda en el portal y deja de sincronizarse.
+- La actividad se firma como "Genesis".
+
+**Configurar (una sola vez):**
+1. En Genesis, la persona **dueña del workspace de innovación** crea una API key de **lectura y escritura** (panel lateral → su cuenta → *API y MCP*).
+2. En Vercel (o en `.env`) agrega `GENESIS_URL` (la dirección de Genesis, sin `/` al final) y `GENESIS_API_KEY` (la key `gxk_…`).
+3. Opcional: `GENESIS_WORKSPACE_ID` si el workspace no tiene "innova" en el nombre, y `GENESIS_AREA` si el área del portal se llama distinto de "Innovación".
+4. Haz Redeploy. Al abrir el área Innovación se crean en Genesis los proyectos y tarjetas que falten; en el **Resumen** de cada proyecto aparece la tarjeta *Genesis · portal de innovación*.
+
 ## Cómo calcula los tiempos
 
 - **Horario:** lunes a jueves 9:00–18:30 con 1 h de comida (14:00–15:00) = 8.5 h. Viernes 9:00–15:00 = 6 h. **Total: 40 h/semana.** Se puede cambiar en *Calendario y configuración*.
@@ -173,6 +195,7 @@ El proyecto ya está preparado: la interfaz se sirve como sitio estático y `/ap
 | `DEFAULT_AREA_NAME` | Opcional; nombre del área a la que se migran los datos existentes (por defecto `Finanzas`). |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | OAuth App de GitHub para que cada persona conecte su cuenta. |
 | `GITHUB_WEBHOOK_SECRET` y `APP_URL` | Webhook para recibir al instante los cambios de GitHub. |
+| `GENESIS_URL` y `GENESIS_API_KEY` | Conexión del área Innovación con Genesis (ver *Portal de innovación conectado a Genesis*). Opcionales: `GENESIS_WORKSPACE_ID`, `GENESIS_AREA`. |
 | `SETUP_CODE` (o `APP_PASSWORD`) | Solo sin Google: código para crear la primera cuenta de administrador. |
 | `ANTHROPIC_API_KEY` y/o `OPENAI_API_KEY` | Llaves del servidor (opcionales si cada usuario usa la suya). |
 | `ANTHROPIC_WORKSPACE_ID` | Solo si la llave de Claude empieza con `sk-ant-usr-`. |
