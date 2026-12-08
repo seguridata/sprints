@@ -232,7 +232,7 @@ test('key sin permiso para crear proyectos: el proyecto se queda en el portal si
 
 test('sin workspace "innova", sincroniza todos los que ve la key y recuerda el de cada proyecto', async () => {
   const data = {
-    'ws-principal': { projects: [{ id: 'gp1', name: 'PORTAL CLIENTES', stages: STAGES }], tasks: [{ id: 'gt1', projectId: 'gp1', title: 'Login', status: 'in_progress', stage: 'development', archived: false }] },
+    'ws-principal': { projects: [{ id: 'gp1', name: 'PORTAL CLIENTES', stages: STAGES, currentStage: 'development', progressPercent: 37.6 }], tasks: [{ id: 'gt1', projectId: 'gp1', title: 'Login', status: 'in_progress', stage: 'development', archived: false }] },
     'ws-agentes': { projects: [{ id: 'gp2', name: 'AGENTE DE VENTAS', stages: STAGES }], tasks: [{ id: 'gt2', projectId: 'gp2', title: 'Prompt base', status: 'todo', stage: 'planning', archived: false }] },
   };
   const writes = [];
@@ -262,6 +262,10 @@ test('sin workspace "innova", sincroniza todos los que ve la key y recuerda el d
   assert.equal(byName['PORTAL CLIENTES'].genesis.workspaceId, 'ws-principal');
   assert.equal(byName['AGENTE DE VENTAS'].genesis.workspaceId, 'ws-agentes');
   assert.equal(byName['AGENTE DE VENTAS'].tasks[0].title, 'Prompt base');
+  // Avance y fase tal como los calcula Genesis
+  assert.equal(byName['PORTAL CLIENTES'].genesis.progressPercent, 38);
+  assert.equal(byName['PORTAL CLIENTES'].genesis.currentStageName, 'Desarrollo');
+  assert.equal(byName['AGENTE DE VENTAS'].genesis.progressPercent, undefined);
   // Un cambio en el portal se escribe en el workspace de ese proyecto
   byName['AGENTE DE VENTAS'].tasks[0].title = 'Prompt base v2';
   await X.syncArea(db, { pull: false });

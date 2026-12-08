@@ -113,6 +113,7 @@ El área **Innovación** se refleja en ambos sentidos en uno o varios workspaces
 - Las tarjetas y los proyectos creados en Genesis se vuelven tareas y proyectos nuevos del área.
 - Si una tarjeta se archiva o se borra en Genesis, la tarea se queda en el portal y deja de sincronizarse.
 - La actividad se firma como "Genesis".
+- El **avance y la fase actual que calcula Genesis** (ponderados por fases) se muestran en el Resumen del proyecto (*Avance en Genesis*) y en Cartera. El avance propio del portal se calcula por horas, así que las tareas importadas sin estimación no lo mueven.
 
 **Configurar (una sola vez):**
 1. En Genesis, una persona **dueña o colaboradora del workspace de innovación** crea una API key de **lectura y escritura** (panel lateral → su cuenta → *API y MCP*). La key tiene los mismos permisos que esa persona: con una cuenta a la que solo le compartieron algunos proyectos se sincronizan solo esos, y los proyectos del portal que no existan en Genesis se quedan solo en el portal (se ligan por nombre en cuanto existan).
