@@ -738,6 +738,23 @@ function genesisCard(p) {
   </div>`;
 }
 
+// Estado de Genesis para toda el área (se ve en Cartera aunque el área todavía no tenga proyectos)
+function genesisAreaCard() {
+  if (!genesisCfg) return '';
+  const st = genesisCfg.state || {};
+  const n = db.projects.filter((p) => p.genesis?.projectId).length;
+  return `<div class="card gh-card" style="margin-bottom:12px">
+    <div class="row"><h2 style="margin:0">Genesis · portal de innovación</h2><span class="spacer"></span>
+      ${genesisCfg.url ? `<a class="btn small" href="${esc(genesisCfg.url)}" target="_blank" rel="noopener">Abrir Genesis</a>` : ''}
+      <button class="btn small" data-act="genesis-sync">Sincronizar ahora</button></div>
+    <div class="small muted" style="margin-top:8px;line-height:1.7">
+      ${n} de ${db.projects.length} proyectos ligados a Genesis${st.lastPull ? ` · última lectura ${S.fmtDate(st.lastPull, true)}` : ' · todavía no se ha leído Genesis'}
+      ${st.pending ? `<br><span class="pill warn">${st.pending} cambios pendientes de enviar</span>` : ''}
+      ${st.lastError ? `<br><span class="pill bad">Error</span> ${esc(st.lastError)}` : ''}
+    </div>
+  </div>`;
+}
+
 async function genesisSync(btn) {
   if (btn) { btn.disabled = true; btn.textContent = 'Sincronizando…'; }
   const r = await api('/api/genesis', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'sync' }) });
@@ -1274,7 +1291,8 @@ function viewBurndown(p) {
 function viewCartera() {
   const active = db.projects.filter((p) => p.status !== 'archivado' && sched.projects[p.id]);
   const load = S.weeklyLoad(db, sched, 12);
-  let html = `<div class="card" style="margin-bottom:12px"><h2>Línea de tiempo de proyectos</h2><div id="portfolioGantt"></div></div>`;
+  let html = genesisAreaCard();
+  html += `<div class="card" style="margin-bottom:12px"><h2>Línea de tiempo de proyectos</h2><div id="portfolioGantt"></div></div>`;
   html += `<div class="card" style="margin-bottom:12px"><h2>Prioridad entre proyectos</h2>
     <div class="muted small" style="margin-bottom:6px">Las personas compartidas atienden primero el proyecto de mayor prioridad (1 = más alta). Cambiar la prioridad recalcula todas las fechas.</div>
     <div class="table-wrap"><table class="data"><thead><tr><th>Prioridad</th><th>Proyecto</th><th>Inicio</th><th>Término estimado</th><th class="num">Horas</th><th>Avance</th><th></th></tr></thead><tbody>

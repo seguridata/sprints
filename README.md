@@ -118,7 +118,7 @@ El área **Innovación** se refleja en ambos sentidos en un workspace de **Genes
 1. En Genesis, una persona **dueña o colaboradora del workspace de innovación** crea una API key de **lectura y escritura** (panel lateral → su cuenta → *API y MCP*). La key tiene los mismos permisos que esa persona: con una cuenta a la que solo le compartieron algunos proyectos se sincronizan solo esos, y los proyectos del portal que no existan en Genesis se quedan solo en el portal (se ligan por nombre en cuanto existan).
 2. En Vercel (o en `.env`) agrega `GENESIS_URL` (la dirección de Genesis, sin `/` al final) y `GENESIS_API_KEY` (la key `gxk_…`).
 3. Opcional: `GENESIS_WORKSPACE_ID` si el workspace no tiene "innova" en el nombre, y `GENESIS_AREA` si el área del portal se llama distinto de "Innovación".
-4. Haz Redeploy. Al abrir el área Innovación se crean en Genesis los proyectos y tarjetas que falten; en el **Resumen** de cada proyecto aparece la tarjeta *Genesis · portal de innovación*.
+4. Haz Redeploy. Al abrir el área Innovación se crean en Genesis los proyectos y tarjetas que falten; en el **Resumen** de cada proyecto, y en **Cartera** para toda el área, aparece la tarjeta *Genesis · portal de innovación* con el estado, los errores y el botón **Sincronizar ahora**.
 
 ## Cómo calcula los tiempos
 
