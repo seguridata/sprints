@@ -173,3 +173,20 @@ test('Google: solo acepta cuentas verificadas del dominio de la empresa', async 
   await assert.rejects(tryClaims({ email: 'ana@seguridata.com', hd: 'seguridata.com', email_verified: false }), /no está verificado/);
   delete process.env.GOOGLE_CLIENT_ID; delete process.env.GOOGLE_CLIENT_SECRET;
 });
+
+test('áreas: roles y vista sin datos de la raíz', async () => {
+  const A = await import('../lib/auth.js');
+  assert.ok(A.isAdmin({ role: 'superadmin' }));
+  assert.ok(A.isSuperAdmin({ role: 'superadmin' }));
+  assert.ok(!A.isSuperAdmin({ role: 'admin' }));
+  const db = { users: [{ id: 'u1', role: 'admin' }], areas: [{ id: 'a1', name: 'Finanzas' }], areaId: 'a1', team: [], projects: [], templates: [], settings: {} };
+  const v = A.viewFor(db, db.users[0]);
+  assert.equal(v.users, undefined);
+  assert.equal(v.areas, undefined);
+  assert.equal(v.areaId, undefined);
+  // Un admin no puede cambiar el área en la que se guarda lo que manda el navegador
+  const merged = A.mergeFromUser(db, { ...v, areaId: 'otra', areas: [], users: [] }, db.users[0]);
+  assert.equal(merged.areaId, 'a1');
+  assert.equal(merged.users.length, 1);
+  assert.equal(merged.areas.length, 1);
+});

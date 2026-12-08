@@ -7,12 +7,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
-import { loadDb, saveDb, storageKind } from './lib/store.js';
+import { loadRoot, saveRoot, loadDb, saveDb, loadArea, saveArea, deleteArea, newAreaData, seedDb, defaultAreaNames, storageKind } from './lib/store.js';
 import { chat, PROVIDERS, serverKeys, serverNow } from './lib/agent.js';
 import { diffActivity, appendActivity } from './lib/activity.js';
 import {
   hashPassword, verifyPassword, passwordProblem, createSessionToken, sessionCookie, userFromRequest,
-  isAdmin, publicUser, viewFor, mergeFromUser,
+  isAdmin, isSuperAdmin, publicUser, viewFor, mergeFromUser,
 } from './lib/auth.js';
 import { uid } from './lib/scheduler.js';
 import { googleEnabled, allowedDomain, startUrl, finishLogin, adminEmails, STATE_COOKIE } from './lib/google.js';
@@ -21,6 +21,7 @@ import {
   listRepos, listOwners, createRepo, ensureWebhook, verifySignature, gh, pushProject, pushLinked, pullProject,
   applyWebhookEvent,
 } from './lib/github.js';
+import { isGenesisArea, genesisConfigured, genesisAreaName, genesisAppUrl, pullDue, syncArea } from './lib/genesis.js';
 import { canSeeProject } from './lib/auth.js';
 import { parseCookies } from './lib/auth.js';
 
@@ -82,6 +83,28 @@ const clean = (v, max = 120) => String(v ?? '').trim().slice(0, max);
 const normEmail = (v) => clean(v, 200).toLowerCase();
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ---------- áreas ----------
+// Cada área es un espacio aislado (proyectos, equipo, plantillas, calendario y agente propios).
+const areaById = (root, id) => (root.areas || []).find((a) => a.id === id) || null;
+async function createArea(root, name, { from = null, seed = false } = {}) {
+  const area = { id: uid('area_'), name, createdAt: serverNow() };
+  await saveArea(area.id, seed ? seedDb() : newAreaData(from));
+  root.areas.push(area);
+  return area;
+}
+// Registra un evento general (sin proyecto) en la actividad de un área
+async function logArea(root, areaId, text, author) {
+  if (!areaById(root, areaId)) return;
+  const data = await loadArea(areaId);
+  data.activity = appendActivity(data.activity, [{ id: uid('a'), at: serverNow(), author, projectId: null, projectName: null, text }]);
+  await saveArea(areaId, data);
+}
+// Áreas que ve la persona: todas para el administrador general, la suya para los demás
+function areasFor(root, me) {
+  const count = (id) => root.users.filter((u) => u.areaId === id && !u.disabled).length;
+  return root.areas.filter((a) => isSuperAdmin(me) || a.id === me.areaId).map((a) => ({ ...a, users: count(a.id) }));
+}
+
 // Código para crear el primer administrador: SETUP_CODE, o APP_PASSWORD si ya estaba configurada.
 // En Vercel es obligatorio, para que el primer visitante de la URL no pueda volverse administrador.
 function setupCodeOk(code) {
@@ -116,8 +139,8 @@ const ghStateCookie = (value, req) => {
 
 // Conectar la cuenta de GitHub de la persona (OAuth): inicio y regreso
 async function handleGithubAuth(req, res, url) {
-  const db = await loadDb();
-  const me = userFromRequest(req, db);
+  const root = await loadRoot();
+  const me = userFromRequest(req, root);
   const back = (q) => redirectWithCookies(res, `/?${q}`, [ghStateCookie(null, req)]);
   if (!me) return back('github_error=' + encodeURIComponent('Inicia sesión en el portal primero.'));
   if (!githubOAuthReady()) return back('github_error=' + encodeURIComponent('El servidor no tiene configurada la app de GitHub (GITHUB_CLIENT_ID y GITHUB_CLIENT_SECRET).'));
@@ -132,11 +155,14 @@ async function handleGithubAuth(req, res, url) {
   try {
     const g = await oauthExchange(q.get('code'), redirectUri);
     me.github = { login: g.login, name: g.name, avatar: g.avatar, scopes: g.scopes, token: encryptToken(g.token), connectedAt: serverNow() };
-    // La persona del Equipo ligada a esta cuenta recibe su usuario de GitHub (para asignarle issues)
-    const member = db.team.find((m) => m.id === me.memberId);
-    if (member) member.github = g.login;
-    db.activity = appendActivity(db.activity, [{ id: uid('a'), at: serverNow(), author: me.name, projectId: null, projectName: null, text: `conectó su cuenta de GitHub (${g.login})` }]);
-    await saveDb(db);
+    // La persona del Equipo ligada a esta cuenta (en su área) recibe su usuario de GitHub (para asignarle issues)
+    if (areaById(root, me.areaId)) {
+      const db = await loadDb(me.areaId, root);
+      const member = db.team.find((m) => m.id === me.memberId);
+      if (member) member.github = g.login;
+      db.activity = appendActivity(db.activity, [{ id: uid('a'), at: serverNow(), author: me.name, projectId: null, projectName: null, text: `conectó su cuenta de GitHub (${g.login})` }]);
+      await saveDb(db, { root: true });
+    } else await saveRoot(root);
     return back('github=conectado');
   } catch (err) {
     return back('github_error=' + encodeURIComponent(err.message));
@@ -150,13 +176,19 @@ async function handleGithubWebhook(req, res) {
   const event = req.headers['x-github-event'];
   if (event === 'ping') return send(res, 200, { ok: true, pong: true });
   const payload = JSON.parse(raw.toString('utf8') || '{}');
-  const db = await loadDb();
-  const before = structuredClone(db);
-  const { project, changed } = applyWebhookEvent(db, event, payload);
-  if (!project || !changed) return send(res, 200, { ok: true, changed: false });
-  db.activity = appendActivity(db.activity, diffActivity(before, db, `GitHub · ${payload.sender?.login || 'alguien'}`, serverNow()));
-  await saveDb(db);
-  return send(res, 200, { ok: true, changed: true });
+  // El repo está ligado a un proyecto de alguna área: se busca área por área
+  const root = await loadRoot();
+  for (const area of root.areas) {
+    const db = await loadDb(area.id, root);
+    const before = structuredClone(db);
+    const { project, changed } = applyWebhookEvent(db, event, payload);
+    if (!project) continue;
+    if (!changed) return send(res, 200, { ok: true, changed: false });
+    db.activity = appendActivity(db.activity, diffActivity(before, db, `GitHub · ${payload.sender?.login || 'alguien'}`, serverNow()));
+    await saveDb(db);
+    return send(res, 200, { ok: true, changed: true });
+  }
+  return send(res, 200, { ok: true, changed: false });
 }
 
 // /api/github: repos de la persona, ligar/desligar proyectos y sincronizar
@@ -168,7 +200,7 @@ async function handleGithub(req, res, me, db) {
   const before = structuredClone(db);
   const finish = async (extra = {}) => {
     db.activity = appendActivity(db.activity, diffActivity(before, db, me.name, serverNow()));
-    await saveDb(db);
+    await saveDb(db, { root: action === 'disconnect-account' });
     return send(res, 200, { ok: true, github: project?.github || null, ...extra });
   };
   switch (action) {
@@ -231,6 +263,20 @@ async function handleGithub(req, res, me, db) {
   }
 }
 
+// /api/genesis: estado y "Sincronizar ahora" con el portal de innovación (solo en esa área)
+async function handleGenesis(req, res, me, db, area) {
+  if (!isGenesisArea(area)) return send(res, 404, { error: `La conexión con Genesis solo aplica al área ${genesisAreaName()}.` });
+  const body = req.method === 'POST' ? await readBody(req) : {};
+  if ((body.action || 'status') === 'status') return send(res, 200, { genesis: db.genesis || null, url: genesisAppUrl() });
+  if (body.action !== 'sync') return send(res, 400, { error: 'Acción desconocida' });
+  const before = structuredClone(db);
+  const out = await syncArea(db, { before, limit: 200 });
+  db.activity = appendActivity(db.activity, diffActivity(before, db, `Genesis · ${me.name}`, serverNow()));
+  await saveDb(db);
+  if (out.error) return send(res, 502, { error: out.error, genesis: db.genesis });
+  return send(res, 200, { ok: true, ...out, genesis: db.genesis });
+}
+
 function redirectWithCookies(res, location, cookies) {
   res.writeHead(302, { Location: location, 'Cache-Control': 'no-store', 'Set-Cookie': cookies });
   res.end();
@@ -243,29 +289,38 @@ const stateCookie = (value, req) => {
 // Regreso de Google: valida el estado, el dominio y crea o actualiza la cuenta.
 // Si la cuenta no existía se crea como miembro; los correos de ADMIN_EMAILS (o la primera
 // persona, si aún no hay administradores) quedan como administradores.
-async function googleCallback(req, res, q, db) {
+async function googleCallback(req, res, q, root) {
   const fail = (msg) => redirectWithCookies(res, `/?login_error=${encodeURIComponent(msg)}`, [stateCookie(null, req)]);
   if (q.get('error')) return fail(q.get('error') === 'access_denied' ? 'Cancelaste el inicio de sesión.' : `Google respondió: ${q.get('error')}`);
   const expected = parseCookies(req.headers.cookie)[STATE_COOKIE];
   if (!expected || expected !== q.get('state')) return fail('La sesión de inicio expiró. Intenta de nuevo.');
   let g;
   try { g = await finishLogin(req, q.get('code')); } catch (err) { return fail(err.message); }
-  db.users ||= [];
-  let u = db.users.find((x) => x.email === g.email);
-  const noAdmins = !db.users.some((x) => x.role === 'admin' && !x.disabled);
+  let u = root.users.find((x) => x.email === g.email);
+  const noAdmins = !root.users.some((x) => x.role === 'superadmin' && !x.disabled);
   const shouldBeAdmin = adminEmails().includes(g.email) || noAdmins;
+  // Si la cuenta no existía entra sin área (un administrador la asigna); los administradores
+  // generales sí reciben un área, y si aún no hay ninguna se crea "General".
   if (!u) {
-    u = { id: uid('u'), email: g.email, name: g.name, role: shouldBeAdmin ? 'admin' : 'miembro', memberId: '', sessionVersion: 0, createdAt: serverNow(), provider: 'google' };
-    db.users.push(u);
-    db.activity = appendActivity(db.activity, [{ id: uid('a'), at: serverNow(), author: g.name, projectId: null, projectName: null, text: `entró por primera vez (${u.role === 'admin' ? 'administrador' : 'miembro'})` }]);
+    u = { id: uid('u'), email: g.email, name: g.name, role: shouldBeAdmin ? 'superadmin' : 'miembro', areaId: '', memberId: '', sessionVersion: 0, createdAt: serverNow(), provider: 'google' };
+    root.users.push(u);
   } else {
     if (u.disabled) return fail('Tu cuenta está desactivada. Habla con un administrador.');
-    if (adminEmails().includes(g.email)) u.role = 'admin';
+    if (adminEmails().includes(g.email)) u.role = 'superadmin';
     if (!u.name || u.name === u.email) u.name = g.name;
   }
+  if (u.role === 'superadmin' && !areaById(root, u.areaId)) {
+    if (!root.areas.length) {
+      const first = await createArea(root, defaultAreaNames()[0], { seed: true });
+      const base = await loadArea(first.id);
+      for (const name of defaultAreaNames().slice(1)) await createArea(root, name, { from: base });
+    }
+    u.areaId = root.areas[0].id;
+  }
+  if (!u.lastLogin) await logArea(root, u.areaId, `entró por primera vez (${u.role === 'superadmin' ? 'administrador general' : u.role === 'admin' ? 'administrador' : 'miembro'})`, u.name);
   u.picture = g.picture;
   u.lastLogin = serverNow();
-  await saveDb(db);
+  await saveRoot(root);
   return redirectWithCookies(res, '/', [sessionCookie(createSessionToken(u), req), stateCookie(null, req)]);
 }
 
@@ -276,8 +331,8 @@ function sendWithCookie(res, code, body, cookie) {
 
 // Rutas /api/auth: consultar sesión, primer administrador, entrar, salir y cambiar contraseña
 async function handleAuth(req, res, url) {
-  const db = await loadDb();
-  const users = db.users || [];
+  const root = await loadRoot();
+  const users = root.users;
   const google = googleEnabled();
   if (req.method === 'GET') {
     const q = url.searchParams;
@@ -285,8 +340,8 @@ async function handleAuth(req, res, url) {
       const { url: to, state } = startUrl(req);
       return redirectWithCookies(res, to, [stateCookie(state, req)]);
     }
-    if (google && (q.get('code') || q.get('error'))) return googleCallback(req, res, q, db);
-    const u = userFromRequest(req, db);
+    if (google && (q.get('code') || q.get('error'))) return googleCallback(req, res, q, root);
+    const u = userFromRequest(req, root);
     return send(res, 200, {
       user: publicUser(u), mode: google ? 'google' : 'password', domain: allowedDomain(), storage: storageKind(),
       needsSetup: !google && users.length === 0, setupNeedsCode: Boolean(process.env.SETUP_CODE || process.env.APP_PASSWORD || process.env.VERCEL),
@@ -306,10 +361,18 @@ async function handleAuth(req, res, url) {
       if (!email.includes('@') || !name) return send(res, 400, { error: 'Escribe nombre y correo.' });
       const problem = passwordProblem(body.password);
       if (problem) return send(res, 400, { error: problem });
-      const user = { id: uid('u'), email, name, role: 'admin', memberId: db.team.some((m) => m.id === body.memberId) ? body.memberId : '', passwordHash: hashPassword(body.password), sessionVersion: 0, createdAt: serverNow() };
-      db.users = [user];
-      db.activity = appendActivity(db.activity, [{ id: uid('a'), at: serverNow(), author: name, projectId: null, projectName: null, text: 'creó la cuenta de administrador' }]);
-      await saveDb(db);
+      // Instalación nueva: la primera cuenta es administrador general y se crea la primera área
+      // Se crean las áreas de la empresa; la primera (o la que se escriba) es la del administrador
+      if (!root.areas.length) {
+        const first = await createArea(root, clean(body.area, 60) || defaultAreaNames()[0], { seed: true });
+        const base = await loadArea(first.id);
+        for (const name of defaultAreaNames()) if (name.toLowerCase() !== first.name.toLowerCase()) await createArea(root, name, { from: base });
+      }
+      const area = root.areas[0];
+      const user = { id: uid('u'), email, name, role: 'superadmin', areaId: area.id, memberId: '', passwordHash: hashPassword(body.password), sessionVersion: 0, createdAt: serverNow() };
+      root.users = [user];
+      await logArea(root, area.id, 'creó la cuenta de administrador general', name);
+      await saveRoot(root);
       return sendWithCookie(res, 200, { user: publicUser(user) }, sessionCookie(createSessionToken(user), req));
     }
     case 'login': {
@@ -320,14 +383,14 @@ async function handleAuth(req, res, url) {
     case 'logout':
       return sendWithCookie(res, 200, { ok: true }, sessionCookie(null, req));
     case 'password': {
-      const u = userFromRequest(req, db);
+      const u = userFromRequest(req, root);
       if (!u) return send(res, 401, { error: 'Inicia sesión.', needsLogin: true });
       if (!verifyPassword(body.current, u.passwordHash)) { await wait(600); return send(res, 403, { error: 'La contraseña actual no es correcta.' }); }
       const problem = passwordProblem(body.next);
       if (problem) return send(res, 400, { error: problem });
       u.passwordHash = hashPassword(body.next);
       u.sessionVersion = (u.sessionVersion || 0) + 1; // cierra las demás sesiones
-      await saveDb(db);
+      await saveRoot(root);
       return sendWithCookie(res, 200, { ok: true }, sessionCookie(createSessionToken(u), req));
     }
     default:
@@ -335,45 +398,73 @@ async function handleAuth(req, res, url) {
   }
 }
 
-// Rutas /api/users: solo administradores
-async function handleUsers(req, res, me, db) {
+// Rutas /api/users: administradores.
+// El administrador general ve a todos, asigna áreas y puede nombrar otros administradores generales.
+// El administrador de un área ve a la gente de su área y a las cuentas que aún no tienen área
+// (para incorporarlas a la suya); no puede tocar a los administradores generales.
+async function handleUsers(req, res, me, root) {
   if (!isAdmin(me)) return send(res, 403, { error: 'Solo un administrador puede gestionar usuarios.' });
-  const users = db.users || [];
-  const save = async (text) => {
-    db.activity = appendActivity(db.activity, [{ id: uid('a'), at: serverNow(), author: me.name, projectId: null, projectName: null, text }]);
-    await saveDb(db);
-    return send(res, 200, { users: users.map(publicUser) });
+  const sup = isSuperAdmin(me);
+  const users = root.users;
+  const visible = (u) => sup || u.areaId === me.areaId || !u.areaId;
+  const listing = () => ({ users: users.filter(visible).map(publicUser), areas: areasFor(root, me) });
+  const save = async (text, areaId = me.areaId) => {
+    await logArea(root, areaId, text, me.name);
+    await saveRoot(root);
+    return send(res, 200, listing());
   };
-  if (req.method === 'GET') return send(res, 200, { users: users.map(publicUser) });
+  if (req.method === 'GET') return send(res, 200, listing());
   const body = await readBody(req);
-  const memberOk = (id) => (db.team.some((m) => m.id === id) ? id : '');
+  const memberOk = async (areaId, id) => (id && areaById(root, areaId) && (await loadArea(areaId)).team.some((m) => m.id === id) ? id : '');
+  const roleOk = (r) => (r === 'superadmin' ? (sup ? 'superadmin' : null) : r === 'admin' ? 'admin' : 'miembro');
+  const supers = users.filter((x) => x.role === 'superadmin' && !x.disabled);
   if (req.method === 'POST') {
     const email = normEmail(body.email);
     const name = clean(body.name, 60);
     if (!email.includes('@') || !name) return send(res, 400, { error: 'Escribe nombre y correo.' });
     if (users.some((x) => x.email === email)) return send(res, 409, { error: 'Ya existe un usuario con ese correo.' });
+    const role = roleOk(body.role);
+    if (!role) return send(res, 403, { error: 'Solo el administrador general puede crear administradores generales.' });
+    const areaId = sup ? (areaById(root, body.areaId) ? body.areaId : '') : me.areaId;
+    if (!areaId && role !== 'superadmin') return send(res, 400, { error: 'Elige el área de la persona.' });
     const google = googleEnabled();
     if (google && !email.endsWith(`@${allowedDomain()}`)) return send(res, 400, { error: `Solo se pueden dar de alta correos @${allowedDomain()}.` });
     if (!google) {
       const problem = passwordProblem(body.password);
       if (problem) return send(res, 400, { error: problem });
     }
-    // En modo Google se da de alta "por adelantado": entra con su cuenta y hereda rol y persona
-    users.push({ id: uid('u'), email, name, role: body.role === 'admin' ? 'admin' : 'miembro', memberId: memberOk(body.memberId), ...(google ? { provider: 'google' } : { passwordHash: hashPassword(body.password) }), sessionVersion: 0, createdAt: serverNow() });
-    db.users = users;
-    return save(`creó la cuenta de ${name}`);
+    // En modo Google se da de alta "por adelantado": entra con su cuenta y hereda rol, área y persona
+    users.push({ id: uid('u'), email, name, role, areaId: areaId || me.areaId, areaChosenAt: serverNow(), memberId: await memberOk(areaId, body.memberId), ...(google ? { provider: 'google' } : { passwordHash: hashPassword(body.password) }), sessionVersion: 0, createdAt: serverNow() });
+    return save(`creó la cuenta de ${name}`, areaId || me.areaId);
   }
   const u = users.find((x) => x.id === body.id);
-  if (!u) return send(res, 404, { error: 'Usuario no encontrado.' });
-  const admins = users.filter((x) => x.role === 'admin' && !x.disabled);
+  if (!u || !visible(u)) return send(res, 404, { error: 'Usuario no encontrado.' });
+  if (!sup && u.role === 'superadmin') return send(res, 403, { error: 'Solo el administrador general puede cambiar a otro administrador general.' });
+  const lastSuper = u.role === 'superadmin' && supers.length === 1 && !u.disabled;
   if (req.method === 'PUT') {
-    if (body.role && body.role !== 'admin' && u.role === 'admin' && admins.length === 1) return send(res, 400, { error: 'Debe quedar al menos un administrador.' });
+    if (body.role) {
+      const role = roleOk(body.role);
+      if (!role) return send(res, 403, { error: 'Solo el administrador general puede nombrar administradores generales.' });
+      if (role !== 'superadmin' && lastSuper) return send(res, 400, { error: 'Debe quedar al menos un administrador general.' });
+      u.role = role;
+    }
     if (body.name) u.name = clean(body.name, 60);
-    if (body.role) u.role = body.role === 'admin' ? 'admin' : 'miembro';
-    if (body.memberId !== undefined) u.memberId = memberOk(body.memberId);
+    if (body.areaId !== undefined) {
+      // El administrador de un área solo puede traer cuentas sin área a la suya o sacarlas de ella
+      const target = sup ? (areaById(root, body.areaId) ? body.areaId : '') : (body.areaId === me.areaId ? me.areaId : '');
+      if (u.areaId !== target) {
+        if (u.id === me.id && !sup) return send(res, 400, { error: 'No puedes sacarte de tu propia área.' });
+        if (u.role === 'superadmin' && !target) return send(res, 400, { error: 'Un administrador general siempre tiene un área abierta.' });
+        u.areaId = target;
+        u.memberId = '';
+        u.areaChosenAt ||= serverNow(); // ya lo decidió un administrador: no vuelve a elegir sola
+        u.sessionVersion = (u.sessionVersion || 0) + 1; // cierra su sesión para que entre ya en su nueva área
+      }
+    }
+    if (body.memberId !== undefined) u.memberId = await memberOk(u.areaId, body.memberId);
     if (body.disabled !== undefined) {
       if (u.id === me.id) return send(res, 400, { error: 'No puedes desactivar tu propia cuenta.' });
-      if (body.disabled && u.role === 'admin' && admins.length === 1) return send(res, 400, { error: 'Debe quedar al menos un administrador.' });
+      if (body.disabled && lastSuper) return send(res, 400, { error: 'Debe quedar al menos un administrador general.' });
       u.disabled = Boolean(body.disabled);
       u.sessionVersion = (u.sessionVersion || 0) + 1; // cierra su sesión
     }
@@ -383,16 +474,123 @@ async function handleUsers(req, res, me, db) {
       u.passwordHash = hashPassword(body.password);
       u.sessionVersion = (u.sessionVersion || 0) + 1;
     }
-    return save(body.password ? `restableció la contraseña de ${u.name}` : body.disabled !== undefined ? `${u.disabled ? 'desactivó' : 'reactivó'} la cuenta de ${u.name}` : `actualizó la cuenta de ${u.name}`);
+    const areaName = areaById(root, u.areaId)?.name;
+    return save(body.password ? `restableció la contraseña de ${u.name}`
+      : body.disabled !== undefined ? `${u.disabled ? 'desactivó' : 'reactivó'} la cuenta de ${u.name}`
+      : body.areaId !== undefined ? (areaName ? `asignó a ${u.name} al área ${areaName}` : `sacó a ${u.name} del área`)
+      : `actualizó la cuenta de ${u.name}`);
   }
   if (req.method === 'DELETE') {
     if (u.id === me.id) return send(res, 400, { error: 'No puedes borrar tu propia cuenta.' });
-    if (u.role === 'admin' && admins.length === 1) return send(res, 400, { error: 'Debe quedar al menos un administrador.' });
-    db.users = users.filter((x) => x !== u);
-    if (db.profilePrefs) delete db.profilePrefs[u.id];
+    if (lastSuper) return send(res, 400, { error: 'Debe quedar al menos un administrador general.' });
+    root.users = users.filter((x) => x !== u);
     return save(`eliminó la cuenta de ${u.name}`);
   }
   return send(res, 405, { error: 'Método no permitido' });
+}
+
+// La primera vez que alguien entra sin área (p. ej. con su cuenta de Google) elige la suya:
+// entra directo a ese portal y queda agregado al Equipo del área (o ligado a la persona con su
+// mismo nombre que ya estuviera en el Equipo). Solo se elige una vez: si un administrador la saca
+// de su área, ya no puede volver a elegir por su cuenta.
+const canChooseArea = (me, root) => !areaById(root, me.areaId) && !me.areaChosenAt;
+async function chooseArea(res, me, root, body) {
+  if (areaById(root, me.areaId)) return send(res, 400, { error: 'Ya tienes un área asignada.' });
+  if (me.areaChosenAt) return send(res, 403, { error: 'Un administrador te sacó de tu área. Pídele que te asigne la correcta.' });
+  const area = areaById(root, body.id);
+  if (!area) return send(res, 404, { error: 'Elige tu área.' });
+  const data = await loadArea(area.id);
+  const taken = new Set(root.users.filter((u) => u.areaId === area.id && u.memberId).map((u) => u.memberId));
+  const same = (x) => x.name.trim().toLowerCase() === me.name.trim().toLowerCase();
+  let member = data.team.find((x) => same(x) && !taken.has(x.id));
+  if (!member) {
+    member = { id: uid('m'), name: me.name, role: clean(body.role, 40), allocation: 1 };
+    data.team.push(member);
+  } else if (body.role && !member.role) member.role = clean(body.role, 40);
+  data.activity = appendActivity(data.activity, [{ id: uid('a'), at: serverNow(), author: me.name, projectId: null, projectName: null, text: `entró al área ${area.name} y se agregó al equipo` }]);
+  await saveArea(area.id, data);
+  me.areaId = area.id;
+  me.memberId = member.id;
+  me.areaChosenAt = serverNow();
+  await saveRoot(root);
+  return send(res, 200, { ok: true, area });
+}
+
+// Rutas /api/areas: el administrador general crea, renombra y borra áreas, se cambia de área
+// y puede mover un proyecto del área abierta a otra. Los demás solo consultan la suya.
+async function handleAreas(req, res, me, root) {
+  if (req.method === 'GET') return send(res, 200, { areas: areasFor(root, me) });
+  const body = await readBody(req);
+  if (body.action === 'choose') return chooseArea(res, me, root, body);
+  if (!isSuperAdmin(me)) return send(res, 403, { error: 'Solo el administrador general puede administrar áreas.' });
+  const done = async (text, areaId = me.areaId, extra = {}) => {
+    if (text) await logArea(root, areaId, text, me.name);
+    await saveRoot(root);
+    return send(res, 200, { ok: true, areas: areasFor(root, me), ...extra });
+  };
+  const area = areaById(root, body.id);
+  switch (body.action) {
+    case 'create': {
+      const name = clean(body.name, 60);
+      if (!name) return send(res, 400, { error: 'Escribe el nombre del área.' });
+      if (root.areas.some((a) => a.name.toLowerCase() === name.toLowerCase())) return send(res, 409, { error: 'Ya existe un área con ese nombre.' });
+      // Arranca con el calendario y las plantillas del área abierta; equipo y proyectos vacíos
+      const from = areaById(root, me.areaId) ? await loadArea(me.areaId) : null;
+      const created = await createArea(root, name, { from });
+      return done(`creó el área ${name}`, created.id, { area: created });
+    }
+    case 'rename': {
+      const name = clean(body.name, 60);
+      if (!area || !name) return send(res, 400, { error: 'Elige el área y escribe el nombre.' });
+      if (root.areas.some((a) => a !== area && a.name.toLowerCase() === name.toLowerCase())) return send(res, 409, { error: 'Ya existe un área con ese nombre.' });
+      const old = area.name;
+      area.name = name;
+      return done(`renombró el área ${old} a ${name}`, area.id);
+    }
+    case 'switch': {
+      if (!area) return send(res, 404, { error: 'Área no encontrada.' });
+      // La persona del Equipo ligada se recuerda por área
+      me.areaMembers = { ...(me.areaMembers || {}), [me.areaId]: me.memberId || '' };
+      me.areaId = area.id;
+      me.memberId = me.areaMembers[area.id] || '';
+      return done(null);
+    }
+    case 'delete': {
+      if (!area) return send(res, 404, { error: 'Área no encontrada.' });
+      if (root.areas.length === 1) return send(res, 400, { error: 'Debe quedar al menos un área.' });
+      const people = root.users.filter((u) => u.areaId === area.id);
+      if (people.length) return send(res, 400, { error: `El área todavía tiene ${people.length} usuario(s) (${people.map((u) => u.name).join(', ')}). Asígnalos a otra área primero.` });
+      const data = await loadArea(area.id);
+      if (data.projects.length) return send(res, 400, { error: `El área todavía tiene ${data.projects.length} proyecto(s). Muévelos o elimínalos primero.` });
+      root.areas = root.areas.filter((a) => a !== area);
+      for (const u of root.users) if (u.areaMembers) delete u.areaMembers[area.id];
+      await saveRoot(root);
+      await deleteArea(area.id);
+      return done(`eliminó el área ${area.name}`);
+    }
+    case 'move-project': {
+      // Mueve un proyecto del área abierta a otra, con sus tareas, su actividad y las personas
+      // del Equipo que tiene asignadas (se copian al equipo del área destino si no están)
+      const to = areaById(root, body.toAreaId);
+      if (!to || to.id === me.areaId) return send(res, 400, { error: 'Elige un área destino distinta.' });
+      const src = await loadArea(me.areaId);
+      const p = src.projects.find((x) => x.id === body.projectId);
+      if (!p) return send(res, 404, { error: 'Proyecto no encontrado en el área abierta.' });
+      const dst = await loadArea(to.id);
+      const used = new Set([...(p.members || []), ...p.tasks.map((t) => t.assignee).filter(Boolean)]);
+      for (const m of src.team) if (used.has(m.id) && !dst.team.some((x) => x.id === m.id)) dst.team.push(structuredClone(m));
+      dst.projects.push(p);
+      dst.activity = [...(dst.activity || []), ...(src.activity || []).filter((e) => e.projectId === p.id)];
+      dst.activity = appendActivity(dst.activity, [{ id: uid('a'), at: serverNow(), author: me.name, projectId: p.id, projectName: p.name, text: `trajo el proyecto desde el área ${areaById(root, me.areaId)?.name}` }]);
+      await saveArea(to.id, dst); // primero el destino: si algo falla, el proyecto no se pierde
+      src.projects = src.projects.filter((x) => x !== p);
+      src.activity = appendActivity((src.activity || []).filter((e) => e.projectId !== p.id), [{ id: uid('a'), at: serverNow(), author: me.name, projectId: null, projectName: null, text: `movió el proyecto ${p.name} al área ${to.name}` }]);
+      await saveArea(me.areaId, src);
+      return send(res, 200, { ok: true, areas: areasFor(root, me) });
+    }
+    default:
+      return send(res, 400, { error: 'Acción desconocida' });
+  }
 }
 
 export async function handler(req, res) {
@@ -402,18 +600,48 @@ export async function handler(req, res) {
     if (url.pathname === '/api/github-webhook' && req.method === 'POST') return await handleGithubWebhook(req, res);
     if (url.pathname === '/api/github-auth') return await handleGithubAuth(req, res, url);
     if (url.pathname.startsWith('/api/')) {
-      const db = await loadDb();
-      const me = userFromRequest(req, db);
-      if (!me) return send(res, 401, { error: 'Inicia sesión.', needsLogin: true, needsSetup: !(db.users || []).length });
+      const root = await loadRoot();
+      const me = userFromRequest(req, root);
+      if (!me) return send(res, 401, { error: 'Inicia sesión.', needsLogin: true, needsSetup: !root.users.length });
 
-      if (url.pathname === '/api/users') return await handleUsers(req, res, me, db);
+      if (url.pathname === '/api/users') return await handleUsers(req, res, me, root);
+      if (url.pathname === '/api/areas') return await handleAreas(req, res, me, root);
+
+      // Todo lo demás trabaja solo con los datos del área de la persona
+      const area = areaById(root, me.areaId);
+      if (!area) {
+        const noArea = { error: 'Tu cuenta todavía no tiene un área asignada. Pide a un administrador que te asigne una.', noArea: true };
+        if (url.pathname === '/api/state' && req.method === 'GET') {
+          // Si aún no elige su área, se le muestran todas para que escoja la suya
+          const choices = canChooseArea(me, root) ? root.areas.map((a) => ({ id: a.id, name: a.name })) : [];
+          return send(res, 200, { ...noArea, me: publicUser(me), areas: areasFor(root, me), choices, storage: storageKind(), auth: { mode: googleEnabled() ? 'google' : 'password', domain: allowedDomain() } });
+        }
+        return send(res, 403, noArea);
+      }
+      // Si la página se cargó con otra área (p. ej. el administrador general se cambió de área en
+      // otra pestaña), no se aplican sus cambios: se pide recargar.
+      const sentArea = req.headers['x-area-id'];
+      if (sentArea && sentArea !== area.id && req.method !== 'GET') return send(res, 409, { error: `Cambiaste al área ${area.name} en otra pestaña. Recarga la página.`, areaChanged: true });
+      const db = await loadDb(area.id, root);
+
       if (url.pathname === '/api/github') return await handleGithub(req, res, me, db);
+      if (url.pathname === '/api/genesis') return await handleGenesis(req, res, me, db, area);
+      const genesisOn = isGenesisArea(area);
 
       if (url.pathname === '/api/state' && req.method === 'GET') {
+        // Portal de innovación: al abrir se traen los cambios de Genesis (como máximo cada 30 s)
+        if (genesisOn && pullDue(db)) {
+          const before = structuredClone(db);
+          await syncArea(db, { before });
+          db.activity = appendActivity(db.activity, diffActivity(before, db, 'Genesis', serverNow()));
+          await saveDb(db);
+        }
         return send(res, 200, {
           db: viewFor(db, me), me: { ...publicUser(me), githubConnected: Boolean(userToken(me)) },
+          area, areas: areasFor(root, me),
           auth: { mode: googleEnabled() ? 'google' : 'password', domain: allowedDomain() },
           github: { oauth: githubOAuthReady(), orgToken: Boolean(process.env.GITHUB_TOKEN), webhook: webhookReady() },
+          genesis: genesisOn ? { url: genesisAppUrl(), state: db.genesis || null } : null,
           now: serverNow(), serverTime: new Date().toISOString(), providers: providersInfo(), storage: storageKind(),
         });
       }
@@ -422,13 +650,29 @@ export async function handler(req, res) {
         if (!body.db || !Array.isArray(body.db.projects)) return send(res, 400, { error: 'Formato inválido' });
         // Se aplica solo lo que el rol permite; la actividad la escribe el servidor con el nombre de la sesión
         const after = mergeFromUser(db, body.db, me, typeof body.loadedAt === 'string' ? body.loadedAt : null);
+        after.areaId = db.areaId; // siempre se guarda en el área de la sesión
         after.activity = appendActivity(db.activity, diffActivity(db, after, me.name, serverNow()));
         // Proyectos ligados a GitHub: se reflejan las tareas nuevas o cambiadas como issues
         if (githubConfigured()) await pushLinked(db, after);
+        // Portal de innovación: se traen los cambios de Genesis (si toca) y se envía lo nuevo o cambiado
+        let genesisPulled = false;
+        if (genesisOn) {
+          const due = pullDue(after);
+          const mid = due ? structuredClone(after) : null;
+          const out = await syncArea(after, { before: db, pull: due });
+          if (due) after.activity = appendActivity(after.activity, diffActivity(mid, after, 'Genesis', serverNow()));
+          genesisPulled = Boolean(out.pulled && (out.pulled.changed || out.pulled.imported || out.pulled.projects));
+        }
         await saveDb(after);
         const githubState = Object.fromEntries((viewFor(after, me).projects || []).filter((p) => p.github)
           .map((p) => [p.id, { project: p.github, tasks: Object.fromEntries(p.tasks.filter((t) => t.github).map((t) => [t.id, t.github])) }]));
-        return send(res, 200, { ok: true, activity: viewFor(after, me).activity, github: githubState, serverTime: new Date().toISOString() });
+        const genesisState = genesisOn ? Object.fromEntries((viewFor(after, me).projects || []).filter((p) => p.genesis)
+          .map((p) => [p.id, { project: p.genesis, tasks: Object.fromEntries(p.tasks.filter((t) => t.genesis).map((t) => [t.id, t.genesis])) }])) : null;
+        return send(res, 200, {
+          ok: true, activity: viewFor(after, me).activity, github: githubState,
+          genesis: genesisState, genesisArea: genesisOn ? after.genesis || null : null, reload: genesisPulled,
+          serverTime: new Date().toISOString(),
+        });
       }
       if (url.pathname === '/api/chat' && req.method === 'POST') {
         const body = await readBody(req);
@@ -438,7 +682,7 @@ export async function handler(req, res) {
             provider: body.provider, model: body.model, apiKey: body.apiKey || undefined,
             history: Array.isArray(body.history) ? body.history : [], text: body.text || 'Analiza los archivos adjuntos.',
             attachments: Array.isArray(body.attachments) ? body.attachments : [], projectId: body.projectId,
-            user: me,
+            user: me, areaId: area.id,
           });
           return send(res, 200, out);
         } catch (err) {

@@ -24,7 +24,12 @@ let profile = null;
 let authMode = 'password'; // 'google' cuando el servidor tiene configurado el inicio con Google
 let authDomain = 'seguridata.com';
 const profileKey = () => me?.id || 'anon';
-const isAdmin = () => me?.role === 'admin';
+const isSuper = () => me?.role === 'superadmin';
+const isAdmin = () => me?.role === 'admin' || isSuper();
+const roleLabel = (r) => ({ superadmin: 'Administrador general', admin: 'Administrador del área', miembro: 'Miembro' }[r] || 'Miembro');
+// Área abierta (cada área es un espacio aparte: proyectos, equipo, plantillas, calendario y agente)
+let currentArea = null;
+let areas = [];
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -46,7 +51,13 @@ const statusLabel = (id) => S.STATUSES.find((s) => s.id === id)?.label || id;
 // ================= datos =================
 // Llamadas al servidor: la sesión viaja en una cookie. Si expira, se pide iniciar sesión de nuevo.
 async function api(url, opts = {}, retried = false) {
-  const r = await fetch(url, { ...opts, credentials: 'same-origin' });
+  // El servidor rechaza cambios hechos con otra área cargada (p. ej. si te cambiaste en otra pestaña)
+  const headers = { ...(opts.headers || {}), ...(currentArea ? { 'X-Area-Id': currentArea.id } : {}) };
+  const r = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
+  if (r.status === 409) {
+    const j = await r.clone().json().catch(() => ({}));
+    if (j.areaChanged) { alert(j.error); location.reload(); throw new Error(j.error); }
+  }
   if (r.status === 401 && url !== '/api/auth') {
     // Si ya se reintentó y el servidor sigue sin reconocer la sesión, no se insiste (evita un bucle)
     if (retried) { showServerProblem(); throw new Error('Sesión no reconocida por el servidor'); }
@@ -118,7 +129,8 @@ async function showLogin() {
       <form id="authForm" class="login-form">
         ${setup ? `<p class="login-note">Primera vez: la cuenta que crees será de <strong>administrador</strong>.</p>
           ${info.setupNeedsCode ? '<label class="field">Código de instalación<input name="code" type="password" required autocomplete="off"></label>' : ''}
-          <label class="field">Nombre<input name="name" required maxlength="60" autocomplete="name"></label>` : ''}
+          <label class="field">Nombre<input name="name" required maxlength="60" autocomplete="name"></label>
+          <label class="field">Primera área<input name="area" maxlength="60" placeholder="Finanzas"></label>` : ''}
         <label class="field">Correo<input name="email" type="email" required autocomplete="${setup ? 'email' : 'username'}"></label>
         <label class="field">Contraseña${setup ? ' (mínimo 10 caracteres)' : ''}<input name="password" type="password" required ${setup ? 'minlength="10" autocomplete="new-password"' : 'autocomplete="current-password"'}></label>
         ${errorHtml(loginError)}
@@ -143,7 +155,7 @@ async function showLogin() {
 
 function openAccountMenu() {
   openModal('Mi cuenta', `
-    <p><strong>${esc(me.name)}</strong> · ${esc(me.email)} · <span class="pill ${isAdmin() ? 'good' : ''}">${isAdmin() ? 'Administrador' : 'Miembro'}</span></p>
+    <p><strong>${esc(me.name)}</strong> · ${esc(me.email)} · <span class="pill ${isAdmin() ? 'good' : ''}">${roleLabel(me.role)}</span>${currentArea ? ` · Área <strong>${esc(currentArea.name)}</strong>` : ''}</p>
     <p class="muted small">${profile?.id ? `Ligada a <strong>${esc(memberName(profile.id))}</strong> del Equipo.` : 'Tu cuenta no está ligada a una persona del Equipo, así que no tienes "Mis tareas". Un administrador puede ligarla en Usuarios.'}</p>
     <div class="card gh-card">
       <h3 style="margin-top:0">${GH_ICON} GitHub</h3>
@@ -193,14 +205,19 @@ function openAccountMenu() {
 
 let storage = 'archivo';
 let githubCfg = { oauth: false, orgToken: false, webhook: false };
+let genesisCfg = null; // portal de innovación: conexión con Genesis (solo en esa área)
 const GH_ICON = "<svg width='16' height='16' viewBox='0 0 16 16' aria-hidden='true' style='vertical-align:-3px'><path fill='currentColor' d='M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z'/></svg>";
 const issueLink = (t) => (t.github?.url ? `<a class="gh-link" href="${esc(t.github.url)}" target="_blank" rel="noopener" title="Abrir el issue en GitHub" onclick="event.stopPropagation()">#${t.github.issue}</a>` : '');
 async function load() {
   const r = await api('/api/state');
   const data = await r.json();
+  if (data.noArea) return showNoArea(data);
   if (!r.ok) { $('#view').innerHTML = `<div class="empty">${esc(data.error || 'No se pudo cargar')}</div>`; return; }
   db = data.db;
   me = data.me;
+  currentArea = data.area || null;
+  areas = data.areas || [];
+  document.title = `Agente de Sprints · ${currentArea?.name || 'SeguriData'}`;
   authMode = data.auth?.mode || authMode;
   authDomain = data.auth?.domain || authDomain;
   profile = { id: me.memberId && db.team.some((m) => m.id === me.memberId) ? me.memberId : null, name: me.name };
@@ -209,15 +226,57 @@ async function load() {
   providers = data.providers || {};
   storage = data.storage || 'archivo';
   githubCfg = data.github || githubCfg;
+  genesisCfg = data.genesis || null;
   ui.loadedAt = data.serverTime || null;
   if (!project() && db.projects.length) ui.projectId = db.projects[0].id;
   if (!db.projects.length && ui.view === 'proyecto') ui.view = 'cartera';
   if (!ui.profileApplied) { ui.boardMember = profile.id || ''; ui.chatState = loadChat(aiCfg().provider); }
   ui.profileApplied = true;
-  if (!isAdmin() && ['equipo', 'plantillas', 'config', 'usuarios'].includes(ui.view)) ui.view = 'mis';
+  if (!isAdmin() && ['equipo', 'plantillas', 'config', 'usuarios', 'areas'].includes(ui.view)) ui.view = 'mis';
+  if (!isSuper() && ui.view === 'areas') ui.view = 'cartera';
+  document.body.classList.toggle('super', isSuper());
   recompute();
   render();
 }
+// Cuenta sin área asignada: no ve datos de ninguna área hasta que un administrador la asigne
+function showNoArea(data) {
+  me = data.me;
+  const choices = data.choices || [];
+  if (choices.length) {
+    // Primera entrada: la persona elige su área y entra directo a ese portal
+    const screen = loginCard(`
+      <form id="areaForm" class="login-form">
+        <p class="login-note">Hola, <strong>${esc(me?.name || '')}</strong>. Cada área de la empresa tiene su propio portal. Elige la tuya para entrar.</p>
+        <label class="field">Mi área<select name="id" required><option value="">— Elige tu área —</option>${choices.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></label>
+        <label class="field">Mi puesto o rol (opcional)<input name="role" maxlength="40" placeholder="p. ej. Desarrollo, QA, Contabilidad"></label>
+        <p class="login-error" id="areaErr" hidden></p>
+        <button class="login-btn" type="submit"><span>Entrar a mi área</span></button>
+      </form>
+      <p class="login-foot">Solo se elige una vez. Si te equivocas, pide al administrador de tu área que te cambie. · <a href="#" id="noAreaLogout">Cerrar sesión</a></p>`);
+    $('#areaForm', screen).onsubmit = async (e) => {
+      e.preventDefault();
+      const f = Object.fromEntries(new FormData(e.target));
+      const name = choices.find((a) => a.id === f.id)?.name;
+      if (!confirm(`¿Entrar al área ${name}? Solo verás los proyectos y el equipo de ${name}.`)) return;
+      const btn = e.target.querySelector('button[type=submit]');
+      btn.disabled = true;
+      const r = await fetch('/api/areas', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'choose', ...f }) });
+      const j = await r.json().catch(() => ({}));
+      btn.disabled = false;
+      if (!r.ok) { const er = $('#areaErr', screen); er.textContent = j.error || 'No se pudo entrar'; er.hidden = false; return; }
+      location.reload();
+    };
+  } else {
+    loginCard(`
+      <p class="login-note"><strong>${esc(me?.name || '')}</strong>, tu cuenta no tiene un área asignada.</p>
+      <p class="login-sub" style="font-size:15px;margin-bottom:18px">Un administrador te sacó de tu área. Pide al administrador de tu área (o al administrador general) que te asigne la correcta; después vuelve a entrar.</p>
+      <a class="login-btn" href="#" id="noAreaRetry"><span>Ya me asignaron, volver a intentar</span></a>
+      <p class="login-foot"><a href="#" id="noAreaLogout">Cerrar sesión</a></p>`);
+    $('#noAreaRetry').onclick = (e) => { e.preventDefault(); location.reload(); };
+  }
+  $('#noAreaLogout').onclick = async (e) => { e.preventDefault(); await postAuth({ action: 'logout' }); location.reload(); };
+}
+
 // Los proyectos sin acceso llegan solo como carga de trabajo (sin nombres) para que las fechas sean reales
 function recompute() {
   const forSchedule = db.hiddenLoad?.length ? { ...db, projects: [...db.projects, ...db.hiddenLoad] } : db;
@@ -249,8 +308,18 @@ function commit({ rerender = true } = {}) {
         if (tg) t.github = tg;
       }
     }
+    // Ids de Genesis que asignó el servidor (portal de innovación)
+    for (const [pid, g] of Object.entries(j.genesis || {})) {
+      const proj = db.projects.find((x) => x.id === pid);
+      if (!proj) continue;
+      proj.genesis = g.project;
+      for (const t of proj.tasks) if (g.tasks[t.id]) t.genesis = g.tasks[t.id];
+    }
+    if (j.genesisArea && genesisCfg) { genesisCfg.state = j.genesisArea; db.genesis = j.genesisArea; }
     if (Array.isArray(j.activity)) db.activity = j.activity;
     const typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+    // Llegaron cambios de Genesis: se recargan los datos (si no estás escribiendo)
+    if (j.reload && $('#modal').hidden && !typing && !ui.savePending) { await load(); return; }
     if ((ghChanged || (ui.tab === 'actividad' && ui.view === 'proyecto')) && $('#modal').hidden && !typing) render();
   }, 250);
 }
@@ -283,7 +352,8 @@ function render() {
       equipo: ['Equipo', 'Personas, rol y dedicación; se comparten entre proyectos según prioridad', viewEquipo],
       plantillas: ['Plantillas', 'Arranca proyectos repetibles en segundos', viewPlantillas],
       config: ['Calendario y configuración', 'Horario laboral, días festivos, factor de enfoque y respaldo', viewConfig],
-      usuarios: ['Usuarios', 'Cuentas, roles y a qué persona del Equipo corresponde cada una', viewUsuarios],
+      usuarios: ['Usuarios', 'Cuentas, roles, área y a qué persona del Equipo corresponde cada una', viewUsuarios],
+      areas: ['Áreas', 'Cada área tiene su propio espacio: proyectos, equipo, plantillas, calendario y agente', viewAreas],
     };
     const [t, sub, fn] = map[ui.view] || map.cartera;
     $('#pageTitle').textContent = t;
@@ -299,7 +369,13 @@ function storageWarning() {
 }
 
 function renderSidebar() {
-  $('#profileChip').innerHTML = `<span class="dot" style="background:${profile.id ? memberColor(profile.id) : 'var(--muted)'}"></span><span class="profile-name" title="${esc(me.email)}">${esc(me.name)} <span class="muted small">· ${isAdmin() ? 'Admin' : 'Miembro'}</span></span><a href="#" data-act="profile" title="Cambiar contraseña o cerrar sesión">Mi cuenta</a><a href="#" data-act="logout" title="Cerrar sesión">Salir</a>`;
+  $('#profileChip').innerHTML = `<span class="dot" style="background:${profile.id ? memberColor(profile.id) : 'var(--muted)'}"></span><span class="profile-name" title="${esc(me.email)}">${esc(me.name)} <span class="muted small">· ${isSuper() ? 'Admin general' : isAdmin() ? 'Admin' : 'Miembro'}</span></span><a href="#" data-act="profile" title="Cambiar contraseña o cerrar sesión">Mi cuenta</a><a href="#" data-act="logout" title="Cerrar sesión">Salir</a>`;
+  // Área abierta; el administrador general puede cambiarse de área
+  $('#areaChip').innerHTML = isSuper() && areas.length > 1
+    ? `<label class="small muted" for="areaSwitch">Área</label><select id="areaSwitch">${areas.map((a) => `<option value="${a.id}" ${a.id === currentArea?.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select>`
+    : `<span class="small muted">Área</span> <strong>${esc(currentArea?.name || '—')}</strong>`;
+  const sw = $('#areaSwitch');
+  if (sw) sw.onchange = () => switchArea(sw.value);
   const mine = profile?.id ? myTasks().filter((x) => x.t.status !== 'done').length : 0;
   $('#myCount').textContent = mine ? String(mine) : '';
   $('#myCount').hidden = !mine;
@@ -414,28 +490,45 @@ async function viewUsuarios() {
   const j = await r.json();
   if (!r.ok) { $('#view').innerHTML = `<div class="empty">${esc(j.error)}</div>`; return; }
   const users = j.users;
+  const allAreas = j.areas || areas;
+  const areaName = (id) => allAreas.find((a) => a.id === id)?.name || '';
+  const here = (u) => u.areaId === currentArea?.id;
   const teamOpts = (sel) => `<option value="">— Ninguna —</option>${db.team.map((m) => `<option value="${m.id}" ${sel === m.id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}`;
-  const linked = new Set(users.map((u) => u.memberId).filter(Boolean));
+  const roleOpts = (sel) => ['miembro', 'admin', ...(isSuper() ? ['superadmin'] : [])].map((r) => `<option value="${r}" ${sel === r ? 'selected' : ''}>${roleLabel(r)}</option>`).join('');
+  const areaOpts = (sel, blank = true) => `${blank ? `<option value="" ${!sel ? 'selected' : ''}>— Sin área —</option>` : ''}${allAreas.map((a) => `<option value="${a.id}" ${sel === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}`;
+  const linked = new Set(users.filter(here).map((u) => u.memberId).filter(Boolean));
+  // Orden: primero el área abierta, luego las cuentas sin área, luego las demás áreas
+  const rank = (u) => (here(u) ? 0 : !u.areaId ? 1 : 2);
+  const sorted = users.slice().sort((a, b) => rank(a) - rank(b) || areaName(a.areaId).localeCompare(areaName(b.areaId)) || a.name.localeCompare(b.name));
+  const areaCell = (u) => {
+    if (isSuper()) return `<select data-f="areaId">${areaOpts(u.areaId, u.role !== 'superadmin')}</select>`;
+    if (!u.areaId) return `<span class="pill warn">Sin área</span> <button class="btn small" data-act="user-claim">Agregar a ${esc(currentArea?.name || 'mi área')}</button>`;
+    return esc(areaName(u.areaId));
+  };
+  const lockedSuper = (u) => !isSuper() && u.role === 'superadmin';
   $('#view').innerHTML = `
     <div class="card" style="margin-bottom:12px">
-      <h2>Cómo funcionan los permisos</h2>
+      <h2>Cómo funcionan las áreas y los permisos</h2>
       <ul class="small" style="margin:0;padding-left:18px">
-        <li><strong>Administrador:</strong> ve y edita todo: proyectos, equipo, configuración, plantillas y usuarios.</li>
-        <li><strong>Miembro:</strong> ve solo los proyectos donde está asignado (en “Editar proyecto → Personas asignadas”) y los que no tienen personas marcadas (de todo el equipo). Puede trabajar las tareas de esos proyectos, pero no crear o borrar proyectos ni cambiar equipo o configuración.</li>
-        <li>Liga cada cuenta con su persona del <strong>Equipo</strong> para que tenga “Mis tareas” y los permisos por proyecto.</li>
-        ${authMode === 'google' ? `<li><strong>Acceso con Google:</strong> cualquier cuenta @${esc(authDomain)} puede entrar; la primera vez se crea como miembro sin proyectos privados. Puedes darla de alta antes para que entre ya con su rol y su persona. Para impedirle la entrada, <strong>desactívala</strong>.</li>` : ''}
+        <li>Cada cuenta pertenece a <strong>un área</strong> y al entrar solo ve los proyectos, el equipo, las plantillas, el calendario y el agente de su área. Área abierta: <strong>${esc(currentArea?.name || '—')}</strong>.</li>
+        <li><strong>Administrador general:</strong> crea áreas, asigna a cada persona su área y puede cambiarse de área desde el menú de la izquierda.</li>
+        <li><strong>Administrador del área:</strong> ve y edita todo dentro de su área (proyectos, equipo, configuración, plantillas y los usuarios de su área).</li>
+        <li><strong>Miembro:</strong> ve solo los proyectos de su área donde está asignado (en “Editar proyecto → Personas asignadas”) y los que no tienen personas marcadas. Puede trabajar sus tareas, pero no crear o borrar proyectos ni cambiar equipo o configuración.</li>
+        <li>Liga cada cuenta con su persona del <strong>Equipo</strong> de su área para que tenga “Mis tareas” y los permisos por proyecto. ${isSuper() ? 'Solo se pueden ligar las cuentas del área abierta.' : ''}</li>
+        ${authMode === 'google' ? `<li><strong>Acceso con Google:</strong> cualquier cuenta @${esc(authDomain)} puede entrar; la primera vez <strong>elige su área</strong> y entra directo a ese portal, ya agregada al Equipo del área. Si eligió mal, sácala del área o muévela (ya no podrá volver a elegir sola). Puedes darla de alta antes para que entre ya con su área, su rol y su persona. Para impedirle la entrada, <strong>desactívala</strong>.</li>` : ''}
       </ul>
     </div>
-    <div class="table-wrap"><table class="data" id="usersTable"><thead><tr><th>Nombre</th><th>Correo</th><th>Rol</th><th>Persona del Equipo</th><th>${authMode === 'google' ? 'Último acceso' : 'Alta'}</th><th></th></tr></thead><tbody>
-      ${users.map((u) => `<tr data-uid="${u.id}">
-        <td><input data-f="name" value="${esc(u.name)}">${u.id === me.id ? ' <span class="pill">tú</span>' : ''}</td>
+    <div class="table-wrap"><table class="data" id="usersTable"><thead><tr><th>Nombre</th><th>Correo</th><th>Área</th><th>Rol</th><th>Persona del Equipo</th><th>${authMode === 'google' ? 'Último acceso' : 'Alta'}</th><th></th></tr></thead><tbody>
+      ${sorted.map((u) => `<tr data-uid="${u.id}">
+        <td><input data-f="name" value="${esc(u.name)}" ${lockedSuper(u) ? 'disabled' : ''}>${u.id === me.id ? ' <span class="pill">tú</span>' : ''}</td>
         <td class="small">${esc(u.email)}</td>
-        <td style="width:140px"><select data-f="role"><option value="miembro" ${u.role !== 'admin' ? 'selected' : ''}>Miembro</option><option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Administrador</option></select></td>
-        <td style="width:180px"><select data-f="memberId">${teamOpts(u.memberId)}</select></td>
+        <td style="width:190px">${lockedSuper(u) ? esc(areaName(u.areaId)) : areaCell(u)}</td>
+        <td style="width:190px">${lockedSuper(u) ? roleLabel(u.role) : `<select data-f="role">${roleOpts(u.role)}</select>`}</td>
+        <td style="width:180px">${here(u) && !lockedSuper(u) ? `<select data-f="memberId">${teamOpts(u.memberId)}</select>` : '<span class="muted small">— (otra área)</span>'}</td>
         <td class="small">${authMode === 'google' ? (u.lastLogin ? S.fmtDate(u.lastLogin, true) : '<span class="muted">Aún no entra</span>') : S.fmtDate(u.createdAt)}</td>
-        <td style="white-space:nowrap">${u.disabled ? '<span class="pill bad">Desactivada</span> ' : ''}${authMode === 'google'
+        <td style="white-space:nowrap">${u.disabled ? '<span class="pill bad">Desactivada</span> ' : ''}${lockedSuper(u) ? '' : authMode === 'google'
           ? (u.id === me.id ? '' : `<button class="btn small" data-act="user-toggle" data-disabled="${u.disabled ? '0' : '1'}">${u.disabled ? 'Reactivar' : 'Desactivar'}</button>`)
-          : `<button class="btn small" data-act="user-reset">Restablecer contraseña</button>${u.id === me.id ? '' : '<button class="btn ghost small danger" data-act="user-del">✕</button>'}`}</td>
+          : `<button class="btn small" data-act="user-reset">Restablecer contraseña</button>${u.id === me.id ? '' : '<button class="btn ghost small danger" data-act="user-del">✕</button>'}`}${!isSuper() && here(u) && u.id !== me.id ? ' <button class="btn ghost small" data-act="user-release" title="La cuenta deja de ver los datos de esta área">Sacar del área</button>' : ''}</td>
       </tr>`).join('')}
     </tbody></table></div>
     <form id="newUser" class="card" style="margin-top:12px">
@@ -443,11 +536,12 @@ async function viewUsuarios() {
       <div class="form-grid">
         <label class="field">Nombre<input name="name" required maxlength="60"></label>
         <label class="field">Correo<input name="email" type="email" required ${authMode === 'google' ? `placeholder="nombre@${esc(authDomain)}"` : ''}></label>
-        <label class="field">Rol<select name="role"><option value="miembro">Miembro</option><option value="admin">Administrador</option></select></label>
-        <label class="field">Persona del Equipo<select name="memberId">${teamOpts(db.team.find((m) => !linked.has(m.id))?.id || '')}</select></label>
+        ${isSuper() ? `<label class="field">Área<select name="areaId" id="newUserArea">${areaOpts(currentArea?.id, false)}</select></label>` : `<label class="field">Área<input value="${esc(currentArea?.name || '')}" disabled></label>`}
+        <label class="field">Rol<select name="role">${roleOpts('miembro')}</select></label>
+        <label class="field">Persona del Equipo<select name="memberId" id="newUserMember">${teamOpts(db.team.find((m) => !linked.has(m.id))?.id || '')}</select></label>
         ${authMode === 'google' ? '' : `<label class="field">Contraseña inicial<input name="password" required minlength="10" value="${genPassword()}"></label>`}
       </div>
-      <p class="muted small">${authMode === 'google' ? `La persona entra con su cuenta de Google @${esc(authDomain)} en ${esc(location.origin)}.` : `Comparte la contraseña inicial por un canal privado y pide que la cambien en “Mi cuenta”. La URL de la app es ${esc(location.origin)}.`}</p>
+      <p class="muted small">${authMode === 'google' ? `La persona entra con su cuenta de Google @${esc(authDomain)} en ${esc(location.origin)}.` : `Comparte la contraseña inicial por un canal privado y pide que la cambien en “Mi cuenta”. La URL de la app es ${esc(location.origin)}.`} La persona del Equipo solo se puede elegir para el área abierta; para otra área, lígala después desde esa área.</p>
       <p class="pill bad" id="userErr" hidden></p>
       <div class="row"><span class="spacer"></span><button class="btn primary" type="submit">Crear usuario</button></div>
     </form>`;
@@ -460,7 +554,9 @@ async function viewUsuarios() {
   };
   $('#usersTable').addEventListener('change', async (e) => {
     const id = e.target.closest('tr').dataset.uid;
-    if (await call('PUT', { id, [e.target.dataset.f]: e.target.value }) && id === me.id) return load();
+    const f = e.target.dataset.f;
+    if (f === 'areaId' && !confirm(`¿Mover esta cuenta al área ${areaName(e.target.value) || '“sin área”'}? Dejará de ver los datos de su área actual y se cerrará su sesión.`)) return viewUsuarios();
+    if (await call('PUT', { id, [f]: e.target.value }) && id === me.id) return load();
     viewUsuarios();
   });
   $('#usersTable').addEventListener('click', async (e) => {
@@ -479,18 +575,114 @@ async function viewUsuarios() {
         if (await call('PUT', { id, disabled: disabling })) viewUsuarios();
       }
     }
+    if (b.dataset.act === 'user-claim' && await call('PUT', { id, areaId: currentArea.id })) viewUsuarios();
+    if (b.dataset.act === 'user-release' && confirm(`¿Sacar a ${name} del área ${currentArea.name}? Dejará de ver sus datos hasta que la asignen a un área.`)) {
+      if (await call('PUT', { id, areaId: '' })) viewUsuarios();
+    }
     if (b.dataset.act === 'user-del' && confirm(`¿Eliminar la cuenta de ${name}? Ya no podrá entrar. Sus tareas y su historial se conservan.`)) {
       if (await call('DELETE', { id })) viewUsuarios();
     }
   }, true);
+  // La persona del Equipo solo aplica si la cuenta nueva es del área abierta
+  const syncMember = () => { const a = $('#newUserArea'); const m = $('#newUserMember'); if (a && m) { m.disabled = a.value !== currentArea?.id; if (m.disabled) m.value = ''; } };
+  $('#newUserArea')?.addEventListener('change', syncMember);
   $('#newUser').onsubmit = async (e) => {
     e.preventDefault();
     const body = Object.fromEntries(new FormData(e.target));
     const res = await api('/api/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const out = await res.json().catch(() => ({}));
     if (!res.ok) { const er = $('#userErr'); er.textContent = out.error; er.hidden = false; return; }
-    alert(authMode === 'google' ? `Usuario dado de alta. ${body.email} ya puede entrar con su cuenta de Google.` : `Usuario creado.\n\nCorreo: ${body.email}\nContraseña inicial: ${body.password}\n\nCompártela por un canal privado.`);
+    const where = areaName(body.areaId || currentArea?.id);
+    alert(authMode === 'google' ? `Usuario dado de alta en el área ${where}. ${body.email} ya puede entrar con su cuenta de Google.` : `Usuario creado en el área ${where}.\n\nCorreo: ${body.email}\nContraseña inicial: ${body.password}\n\nCompártela por un canal privado.`);
     viewUsuarios();
+  };
+}
+
+// ================= áreas (solo administrador general) =================
+async function switchArea(id) {
+  if (ui.savePending) await new Promise((r) => setTimeout(r, 600)); // que termine de guardar el área actual
+  const r = await api('/api/areas', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'switch', id }) });
+  if (!r.ok) { alert((await r.json().catch(() => ({}))).error || 'No se pudo cambiar de área'); return; }
+  ui.projectId = null;
+  ui.profileApplied = false;
+  currentArea = null;
+  await load();
+}
+
+async function viewAreas() {
+  if (!isSuper()) { $('#view').innerHTML = '<div class="empty">Solo el administrador general puede ver esta sección.</div>'; return; }
+  const r = await api('/api/areas');
+  const j = await r.json();
+  if (!r.ok) { $('#view').innerHTML = `<div class="empty">${esc(j.error)}</div>`; return; }
+  areas = j.areas;
+  const others = areas.filter((a) => a.id !== currentArea?.id);
+  $('#view').innerHTML = `
+    <div class="card" style="margin-bottom:12px">
+      <p class="small" style="margin:0">Cada área es un espacio aparte: sus propios proyectos, equipo, plantillas, calendario y conversaciones con el agente. Nadie de un área ve ni modifica los datos de otra. Asigna a cada persona su área en <a href="#" data-view="usuarios">Usuarios</a>.</p>
+    </div>
+    <div class="table-wrap"><table class="data" id="areasTable"><thead><tr><th>Área</th><th>Usuarios activos</th><th>Alta</th><th></th></tr></thead><tbody>
+      ${areas.map((a) => `<tr data-id="${a.id}">
+        <td><input data-f="name" value="${esc(a.name)}">${a.id === currentArea?.id ? ' <span class="pill good">abierta</span>' : ''}</td>
+        <td>${a.users}</td>
+        <td class="small">${a.createdAt ? S.fmtDate(a.createdAt) : '—'}</td>
+        <td style="white-space:nowrap">${a.id === currentArea?.id ? '' : `<button class="btn small" data-act="area-open">Abrir</button> <button class="btn ghost small danger" data-act="area-del">Eliminar</button>`}</td>
+      </tr>`).join('')}
+    </tbody></table></div>
+    <form id="newArea" class="card" style="margin-top:12px">
+      <h2>Nueva área</h2>
+      <div class="form-grid"><label class="field">Nombre<input name="name" required maxlength="60" placeholder="p. ej. Recursos Humanos"></label></div>
+      <p class="muted small">Arranca con el calendario, los festivos, los factores de IA y las plantillas de ${esc(currentArea?.name || 'el área abierta')}; el equipo y los proyectos empiezan vacíos.</p>
+      <div class="row"><span class="spacer"></span><button class="btn primary" type="submit">Crear área</button></div>
+    </form>
+    ${others.length && db.projects.length ? `<form id="moveProject" class="card" style="margin-top:12px">
+      <h2>Mover un proyecto a otra área</h2>
+      <div class="form-grid">
+        <label class="field">Proyecto de ${esc(currentArea?.name || '')}<select name="projectId">${db.projects.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></label>
+        <label class="field">Área destino<select name="toAreaId">${others.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></label>
+      </div>
+      <p class="muted small">Se mueve con sus tareas, su historial y su conexión con GitHub. Las personas del Equipo asignadas se copian al equipo del área destino.</p>
+      <div class="row"><span class="spacer"></span><button class="btn" type="submit">Mover proyecto</button></div>
+    </form>` : ''}`;
+  const call = async (body) => {
+    const res = await api('/api/areas', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) { alert(out.error || 'No se pudo guardar'); return null; }
+    areas = out.areas || areas;
+    return out;
+  };
+  $('#areasTable').addEventListener('change', async (e) => {
+    const id = e.target.closest('tr').dataset.id;
+    if (await call({ action: 'rename', id, name: e.target.value })) {
+      if (id === currentArea?.id) currentArea.name = e.target.value.trim();
+      renderSidebar();
+    }
+    viewAreas();
+  });
+  $('#areasTable').addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-act]');
+    if (!b) return;
+    e.stopPropagation();
+    const id = b.closest('tr').dataset.id;
+    const name = areas.find((a) => a.id === id)?.name;
+    if (b.dataset.act === 'area-open') { ui.view = 'cartera'; return switchArea(id); }
+    if (b.dataset.act === 'area-del' && confirm(`¿Eliminar el área ${name}? Solo se puede si ya no tiene usuarios ni proyectos. Se borran su equipo, plantillas y calendario.`)) {
+      if (await call({ action: 'delete', id })) { renderSidebar(); viewAreas(); }
+    }
+  }, true);
+  $('#newArea').onsubmit = async (e) => {
+    e.preventDefault();
+    const out = await call({ action: 'create', name: new FormData(e.target).get('name') });
+    if (out) { renderSidebar(); viewAreas(); }
+  };
+  const mv = $('#moveProject');
+  if (mv) mv.onsubmit = async (e) => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    const pName = db.projects.find((p) => p.id === f.projectId)?.name;
+    const aName = areas.find((a) => a.id === f.toAreaId)?.name;
+    if (!confirm(`¿Mover “${pName}” al área ${aName}? Dejará de verse en ${currentArea.name}.`)) return;
+    if (ui.savePending) await new Promise((r) => setTimeout(r, 600));
+    if (await call({ action: 'move-project', ...f })) { alert(`“${pName}” ahora está en el área ${aName}.`); await load(); }
   };
 }
 
@@ -522,6 +714,42 @@ function githubCard(p) {
     </div>
     <p class="small muted" style="margin-bottom:0">En GitHub: cerrar el issue = Hecho · etiqueta “en progreso”/“en revisión” · un PR que mencione <code>#número</code> pasa la tarea a En revisión y al fusionarse con <code>Closes #número</code> la termina · un commit con <code>#número</code> la pone En progreso.</p>
   </div>`;
+}
+
+// ================= Genesis (portal de innovación) =================
+function genesisCard(p) {
+  if (!genesisCfg) return '';
+  const g = p.genesis;
+  const st = genesisCfg.state || {};
+  const linked = p.tasks.filter((t) => t.genesis?.id && !t.genesis.removed).length;
+  return `<div class="card gh-card" style="margin-top:12px">
+    <div class="row"><h2 style="margin:0">Genesis · portal de innovación</h2><span class="spacer"></span>
+      ${genesisCfg.url ? `<a class="btn small" href="${esc(genesisCfg.url)}" target="_blank" rel="noopener">Abrir Genesis</a>` : ''}
+      <button class="btn small" data-act="genesis-sync">Sincronizar ahora</button></div>
+    <div class="small muted" style="margin-top:8px;line-height:1.7">
+      ${g ? `${linked} de ${p.tasks.length} tareas reflejadas en el Kanban de Genesis`
+        : st.cannotCreateAt ? 'Este proyecto no está en Genesis y la API key no tiene permiso para crearlo. Se ligará solo en cuanto exista en Genesis un proyecto con el mismo nombre (o cuando la key sea de una persona dueña o colaboradora del workspace).'
+        : 'Este proyecto se creará en Genesis en la siguiente sincronización.'}
+      ${st.lastPull ? ` · última lectura ${S.fmtDate(st.lastPull, true)}` : ''}${g?.lastPush ? ` · último envío ${S.fmtDate(g.lastPush, true)}` : ''}
+      ${st.pending ? `<br><span class="pill warn">${st.pending} cambios pendientes de enviar</span> — usa “Sincronizar ahora”.` : ''}
+      ${st.lastError ? `<br><span class="pill bad">Error</span> ${esc(st.lastError)}` : ''}
+    </div>
+    <p class="small muted" style="margin-bottom:0">Todo lo del área se refleja en Genesis y al revés: mover la tarjeta de columna, cambiar título, descripción o fecha límite en Genesis actualiza la tarea aquí. Las tarjetas y proyectos nuevos de Genesis aparecen aquí. “En revisión” se ve en Genesis como “En progreso”.</p>
+  </div>`;
+}
+
+async function genesisSync(btn) {
+  if (btn) { btn.disabled = true; btn.textContent = 'Sincronizando…'; }
+  const r = await api('/api/genesis', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'sync' }) });
+  const j = await r.json().catch(() => ({}));
+  let msg;
+  if (!r.ok) msg = j.error || 'No se pudo sincronizar con Genesis.';
+  else {
+    const pu = j.pulled || {}, ps = j.pushed || {};
+    msg = `Genesis: ${pu.changed || 0} cambios recibidos, ${pu.imported || 0} tarjetas y ${pu.projects || 0} proyectos nuevos · ${ps.created || 0} tarjetas creadas, ${ps.updated || 0} actualizadas${ps.pending ? `, ${ps.pending} pendientes` : ''}.`;
+  }
+  await load();
+  setTimeout(() => alert(msg), 50);
 }
 
 async function githubAction(action, p, btn) {
@@ -670,6 +898,7 @@ function viewResumen(p) {
       <div class="legend"><span><i style="background:var(--s1)"></i>Real</span><span><i style="background:var(--s2)"></i>Pronóstico del plan</span>${p.baseline ? '<span><i style="background:var(--ideal)"></i>Línea base</span>' : ''}</div>
       <div id="release"></div>
     </div>
+    ${genesisCard(p)}
     ${githubCard(p)}
     ${p.description ? `<div class="card" style="margin-top:12px"><h2>Descripción</h2><div style="white-space:pre-wrap">${esc(p.description)}</div></div>` : ''}`;
 
@@ -1577,6 +1806,7 @@ document.addEventListener('click', (e) => {
     case 'profile': e.preventDefault(); openAccountMenu(); break;
     case 'gh-connect': openGithubConnectModal(p); break;
     case 'gh-sync': githubAction('sync', p, a); break;
+    case 'genesis-sync': genesisSync(a); break;
     case 'gh-disconnect':
       if (confirm(`¿Desligar "${p.name}" de ${p.github?.repo}? Los issues se quedan en GitHub, pero ya no se sincronizarán.`)) githubAction('disconnect', p, a);
       break;
@@ -1761,7 +1991,8 @@ const aiCfg = () => {
     key: (p) => localGet(`aiKey_${p}`) || '',
   };
 };
-const chatKey = (p) => `chat_${p}_${profileKey()}`;
+// El historial del chat se guarda por área (el área migrada conserva la llave anterior)
+const chatKey = (p) => `chat_${p}_${profileKey()}${currentArea && currentArea.id !== 'area_principal' ? `_${currentArea.id}` : ''}`;
 function loadChat(p) {
   const raw = safeJson(localGet(chatKey(p))) || (p === 'anthropic' && Array.isArray(safeJson(localGet('chatHistory'))) ? { messages: safeJson(localGet('chatHistory')), usage: {} } : null);
   return raw && Array.isArray(raw.messages) ? raw : { messages: [], usage: {} };

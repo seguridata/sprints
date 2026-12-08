@@ -15,15 +15,29 @@ Herramienta local para planificar proyectos por sprints. Le platicas cada proyec
 | **Cartera** | Todos los proyectos en una línea de tiempo, su prioridad, y un mapa de carga semanal por persona para ver dónde cabe un proyecto nuevo. |
 | **Plantillas** | Proyectos que se repiten (web, integración API, implementación en cliente). Puedes guardar cualquier proyecto como plantilla; usa las horas reales para que la siguiente estimación salga más precisa. |
 
+## Áreas
+
+Cada área de la empresa (Finanzas, Recursos Humanos, …) tiene **su propio espacio**: proyectos, tareas, equipo, plantillas, calendario, actividad y agente. Cada cuenta pertenece a un área y, al entrar, solo ve y modifica los datos de esa área; el agente tampoco puede leer ni cambiar otra área.
+
+- **Administrador general:** crea, renombra y elimina áreas (en **Áreas**), asigna a cada persona su área (en **Usuarios**), puede cambiarse de área con el selector de la izquierda y mover un proyecto de un área a otra.
+- **Administrador del área:** administra todo dentro de su área, incluidos sus usuarios. Puede traer a su área las cuentas que aún no tienen área.
+- **Miembro:** igual que antes, dentro de su área.
+- **Primera entrada:** quien entra por primera vez sin área (p. ej. con su cuenta de Google @seguridata.com) **elige su área** y su puesto, entra directo a ese portal y queda agregado al **Equipo** del área (o ligado a la persona con su mismo nombre que ya estuviera). Solo se elige una vez: si un administrador la saca de su área, ya no ve datos hasta que la asignen.
+- Un área nueva arranca con el calendario, los factores de IA y las plantillas del área abierta; el equipo y los proyectos empiezan vacíos.
+
+**Migración automática:** la primera vez que arranca esta versión, los datos que ya existían (proyectos, equipo, plantillas, calendario y actividad) pasan completos a una primera área llamada `DEFAULT_AREA_NAME` (por defecto **Finanzas**; se puede renombrar después). Además se crean, vacías, las demás áreas de la empresa: **Desarrollo, Ciberseguridad, QA, Innovación, Operaciones, 4B y RH** (con el calendario y las plantillas actuales). La lista se puede cambiar con la variable `AREAS` (nombres separados por comas; la primera recibe los datos existentes). Todas las cuentas quedan en esa área y los administradores existentes pasan a ser **administradores generales**. Antes de migrar se guarda un respaldo intacto en `agente-sprints:db:respaldo-v1` (Redis) o `data/db.v1-respaldo.json` (local).
+
+**Cómo se guarda:** la llave principal (`DB_KEY`, por defecto `agente-sprints:db`) contiene solo usuarios y áreas; cada área vive en su propia llave `agente-sprints:db:area:<id>` (o `data/areas/<id>.json`).
+
 ## Cuentas y permisos
 
 ### Acceso con Google (cuentas @seguridata.com)
 
 Si están configuradas `GOOGLE_CLIENT_ID` y `GOOGLE_CLIENT_SECRET`, la app muestra **"Entrar con Google"** y solo acepta cuentas verificadas del dominio `ALLOWED_DOMAIN` (por defecto `seguridata.com`). El servidor valida el dominio aunque se intente con otra cuenta, y las contraseñas locales se desactivan.
 
-- La primera vez que alguien entra se crea su cuenta como **miembro**: solo ve los proyectos "de todo el equipo" hasta que un administrador lo ligue con su persona del Equipo o lo asigne a proyectos.
-- Los correos de `ADMIN_EMAILS` entran siempre como **administradores**. Si no está configurada, la primera persona que entra queda como administradora.
-- Un administrador puede **dar de alta por adelantado** un correo (con rol y persona) y **desactivar** cuentas para impedirles la entrada.
+- La primera vez que alguien entra se crea su cuenta como **miembro**, elige su área y entra a ese portal (ver **Áreas**). Si un administrador la dio de alta antes, entra directo con el área, el rol y la persona que le pusieron.
+- Los correos de `ADMIN_EMAILS` entran siempre como **administradores generales**. Si no está configurada, la primera persona que entra queda como administradora general.
+- Un administrador puede **dar de alta por adelantado** un correo (con área, rol y persona) y **desactivar** cuentas para impedirles la entrada.
 
 **Configurar Google (una sola vez, la hace quien administre Google Workspace o Google Cloud):**
 1. En https://console.cloud.google.com crea un proyecto (por ejemplo "Agente de Sprints").
@@ -83,6 +97,28 @@ Cada persona conecta **su cuenta de GitHub** en **Mi cuenta → Conectar con Git
 3. **Webhook:** en Vercel agrega `GITHUB_WEBHOOK_SECRET` (un valor aleatorio largo) y `APP_URL=https://sprints-rho.vercel.app`. Al ligar un proyecto, el portal crea el webhook del repo.
 4. **Permitir la app en la organización:** si la organización restringe apps de terceros, un *owner* debe aprobarla en *Settings → Third-party access*.
 5. **Publicar:** haz Redeploy.
+
+## Portal de innovación conectado a Genesis
+
+El área **Innovación** se refleja en ambos sentidos en un workspace de **Genesis** (genesis-workspace-controller), usando su API REST. Las demás áreas no se tocan.
+
+**Portal → Genesis** (al guardar, cuando el agente hace cambios y con **Sincronizar ahora**):
+- Cada proyecto del área es un proyecto de Genesis (si ya existe uno con el mismo nombre, se liga a ese) y cada tarea una tarjeta de su Kanban.
+- Columnas: *Por hacer* → To do, *En progreso* y *En revisión* → In progress, *Hecho* → Done.
+- La fase de la tarea se traduce a la fase de Genesis (Análisis/Diseño → Planeación, Desarrollo, QA → Testing, Despliegue/Implementación/Cierre → Despliegue). La fecha límite se envía como *deadline*, y el sprint y las horas estimadas van al pie de la descripción.
+- Una tarea borrada en el portal se **archiva** en Genesis. Un proyecto borrado se queda en Genesis, pero no se vuelve a importar.
+
+**Genesis → Portal** (al abrir el portal, como máximo cada 30 s, antes de cada guardado y con **Sincronizar ahora**):
+- Mover una tarjeta de columna, o cambiar su título, descripción o fecha límite, actualiza la tarea. Una tarea *En revisión* se queda así mientras la tarjeta siga en *In progress*.
+- Las tarjetas y los proyectos creados en Genesis se vuelven tareas y proyectos nuevos del área.
+- Si una tarjeta se archiva o se borra en Genesis, la tarea se queda en el portal y deja de sincronizarse.
+- La actividad se firma como "Genesis".
+
+**Configurar (una sola vez):**
+1. En Genesis, una persona **dueña o colaboradora del workspace de innovación** crea una API key de **lectura y escritura** (panel lateral → su cuenta → *API y MCP*). La key tiene los mismos permisos que esa persona: con una cuenta a la que solo le compartieron algunos proyectos se sincronizan solo esos, y los proyectos del portal que no existan en Genesis se quedan solo en el portal (se ligan por nombre en cuanto existan).
+2. En Vercel (o en `.env`) agrega `GENESIS_URL` (la dirección de Genesis, sin `/` al final) y `GENESIS_API_KEY` (la key `gxk_…`).
+3. Opcional: `GENESIS_WORKSPACE_ID` si el workspace no tiene "innova" en el nombre, y `GENESIS_AREA` si el área del portal se llama distinto de "Innovación".
+4. Haz Redeploy. Al abrir el área Innovación se crean en Genesis los proyectos y tarjetas que falten; en el **Resumen** de cada proyecto aparece la tarjeta *Genesis · portal de innovación*.
 
 ## Cómo calcula los tiempos
 
@@ -154,9 +190,12 @@ El proyecto ya está preparado: la interfaz se sirve como sitio estático y `/ap
 |---|---|
 | `SESSION_SECRET` | **Obligatoria.** Firma las sesiones. Genera un valor aleatorio largo (ver `.env.example`). |
 | `GOOGLE_CLIENT_ID` y `GOOGLE_CLIENT_SECRET` | Acceso con Google, solo @seguridata.com (recomendado). |
-| `ADMIN_EMAILS` | Correos que entran como administradores, separados por comas. |
+| `ADMIN_EMAILS` | Correos que entran como administradores generales, separados por comas. |
+| `AREAS` | Opcional; áreas que se crean al migrar o instalar, separadas por comas (por defecto Finanzas, Desarrollo, Ciberseguridad, QA, Innovación, Operaciones, 4B, RH). |
+| `DEFAULT_AREA_NAME` | Opcional; nombre del área a la que se migran los datos existentes (por defecto `Finanzas`). |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | OAuth App de GitHub para que cada persona conecte su cuenta. |
 | `GITHUB_WEBHOOK_SECRET` y `APP_URL` | Webhook para recibir al instante los cambios de GitHub. |
+| `GENESIS_URL` y `GENESIS_API_KEY` | Conexión del área Innovación con Genesis (ver *Portal de innovación conectado a Genesis*). Opcionales: `GENESIS_WORKSPACE_ID`, `GENESIS_AREA`. |
 | `SETUP_CODE` (o `APP_PASSWORD`) | Solo sin Google: código para crear la primera cuenta de administrador. |
 | `ANTHROPIC_API_KEY` y/o `OPENAI_API_KEY` | Llaves del servidor (opcionales si cada usuario usa la suya). |
 | `ANTHROPIC_WORKSPACE_ID` | Solo si la llave de Claude empieza con `sk-ant-usr-`. |
@@ -200,5 +239,5 @@ El proyecto ya está preparado: la interfaz se sirve como sitio estático y `/ap
   - **Claude:** usa el SDK oficial `@anthropic-ai/sdk`. El modelo predeterminado es `claude-opus-5-5`; en Opus 5.5 se activa el *fallback* del servidor (`fallbacks: "default"`).
   - **ChatGPT:** usa el SDK oficial `openai` (Chat Completions con *function calling*). El modelo predeterminado es `gpt-5.4`.
   - Los modelos predeterminados se cambian con `CLAUDE_MODEL` / `OPENAI_MODEL`, o cada usuario elige el suyo en *Ajustes*.
-- El historial del chat se guarda en el navegador de cada persona, separado por proveedor. El botón "Limpiar" empieza una conversación nueva.
+- El historial del chat se guarda en el navegador de cada persona, separado por proveedor y por área. El botón "Limpiar" empieza una conversación nueva.
 - Los documentos Word (.docx) no se leen directamente: guárdalos como PDF o pega el texto.
