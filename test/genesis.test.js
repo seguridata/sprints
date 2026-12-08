@@ -229,3 +229,15 @@ test('key sin permiso para crear proyectos: el proyecto se queda en el portal si
   assert.equal(db.projects[0].genesis.projectId, 'gp');
   assert.equal(g.tasks.length, 4);
 });
+
+test('si no encuentra el workspace de innovación, el error lista los que ve la key', async () => {
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ data: { workspaces: [
+    { id: 'ws-a', name: 'Ventas', role: 'owner' }, { id: 'ws-b', role: 'editor', ownerName: 'Laura' },
+  ] } }) });
+  const db = sampleDb();
+  const out = await X.syncArea(db, { push: false });
+  assert.match(out.error, /GENESIS_WORKSPACE_ID/);
+  assert.match(out.error, /Ventas \(owner\): ws-a/);
+  assert.match(out.error, /de Laura \(editor\): ws-b/);
+  assert.match(db.genesis.lastError, /ws-b/);
+});
