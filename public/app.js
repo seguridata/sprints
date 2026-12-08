@@ -727,7 +727,7 @@ function genesisCard(p) {
       ${genesisCfg.url ? `<a class="btn small" href="${esc(genesisCfg.url)}" target="_blank" rel="noopener">Abrir Genesis</a>` : ''}
       <button class="btn small" data-act="genesis-sync">Sincronizar ahora</button></div>
     <div class="small muted" style="margin-top:8px;line-height:1.7">
-      ${g ? `${linked} de ${p.tasks.length} tareas reflejadas en el Kanban de Genesis`
+      ${g ? `${linked} de ${p.tasks.length} tareas reflejadas en el Kanban de Genesis${g.progressPercent != null ? ` · avance en Genesis ${g.progressPercent} %${g.currentStageName ? ` (fase ${esc(g.currentStageName)})` : ''}` : ''}`
         : st.cannotCreateAt ? 'Este proyecto no está en Genesis y la API key no tiene permiso para crearlo. Se ligará solo en cuanto exista en Genesis un proyecto con el mismo nombre (o cuando la key sea de una persona dueña o colaboradora del workspace).'
         : 'Este proyecto se creará en Genesis en la siguiente sincronización.'}
       ${st.lastPull ? ` · última lectura ${S.fmtDate(st.lastPull, true)}` : ''}${g?.lastPush ? ` · último envío ${S.fmtDate(g.lastPush, true)}` : ''}
@@ -863,6 +863,7 @@ function viewResumen(p) {
   const kpis = [
     ['Término estimado', S.fmtDate(sp.end), baselineDiff == null ? 'Sin línea base' : baselineDiff === 0 ? 'En línea con la línea base' : `${baselineDiff > 0 ? '+' : ''}${baselineDiff} días hábiles vs línea base`],
     ['Avance', `${Math.round(sp.progress * 100)} %`, `${h1(sp.doneHours)} de ${h1(sp.totalHours)} h`],
+    ...(genesisCfg && p.genesis?.progressPercent != null ? [['Avance en Genesis', `${p.genesis.progressPercent} %`, p.genesis.currentStageName ? `Fase actual: ${p.genesis.currentStageName}` : 'Calculado por fases en Genesis']] : []),
     ['Sprint actual', cur != null ? `${cur + 1} de ${sp.sprints.length}` : `${sp.sprints.length} sprints`, cur != null ? `${S.fmtDate(sp.sprints[cur].start)} – ${S.fmtDate(sp.sprints[cur].end)}` : sched.now < sp.start ? 'Aún no inicia' : 'Fuera de rango'],
     ['Capacidad semanal', `${h1(teamWeekly)} h`, `${sp.members.length} persona(s) · enfoque ${Math.round(db.settings.focusFactor * 100)} %`],
     ['Precisión de estimación', sp.accuracy ? `${h1(sp.accuracy)}×` : '—', sp.accuracy ? `${sp.accuracy > 1.1 ? 'Se tarda más de lo estimado' : sp.accuracy < 0.9 ? 'Se tarda menos de lo estimado' : 'Estimaciones acertadas'}${sp.observedAiFactor ? ` · factor IA real ${Math.round(sp.observedAiFactor * 100)} %` : ''}` : 'Registra horas reales al terminar'],
@@ -1298,7 +1299,7 @@ function viewCartera() {
     <div class="table-wrap"><table class="data"><thead><tr><th>Prioridad</th><th>Proyecto</th><th>Inicio</th><th>Término estimado</th><th class="num">Horas</th><th>Avance</th><th></th></tr></thead><tbody>
     ${active.sort((a, b) => (a.priority || 99) - (b.priority || 99)).map((p, i) => {
       const sp = sched.projects[p.id];
-      return `<tr><td>${i + 1}</td><td><a href="#" data-project="${p.id}">${esc(p.name)}</a></td><td>${S.fmtDate(p.startDate)}</td><td>${S.fmtDate(sp.end)}</td><td class="num">${h1(sp.totalHours)}</td><td>${Math.round(sp.progress * 100)} %</td>
+      return `<tr><td>${i + 1}</td><td><a href="#" data-project="${p.id}">${esc(p.name)}</a></td><td>${S.fmtDate(p.startDate)}</td><td>${S.fmtDate(sp.end)}</td><td class="num">${h1(sp.totalHours)}</td><td>${Math.round(sp.progress * 100)} %${genesisCfg && p.genesis?.progressPercent != null ? ` <span class="muted small">· Genesis ${p.genesis.progressPercent} %</span>` : ''}</td>
       <td><span class="admin-only"><button class="btn ghost small" data-prio="${p.id}" data-dir="-1">↑</button><button class="btn ghost small" data-prio="${p.id}" data-dir="1">↓</button></span></td></tr>`;
     }).join('') || '<tr><td colspan="7" class="empty">Sin proyectos activos</td></tr>'}</tbody></table></div></div>`;
   html += `<div class="card"><h2>Carga semanal por persona (próximas 12 semanas)</h2>
