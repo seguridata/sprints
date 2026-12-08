@@ -748,7 +748,7 @@ function genesisAreaCard() {
       ${genesisCfg.url ? `<a class="btn small" href="${esc(genesisCfg.url)}" target="_blank" rel="noopener">Abrir Genesis</a>` : ''}
       <button class="btn small" data-act="genesis-sync">Sincronizar ahora</button></div>
     <div class="small muted" style="margin-top:8px;line-height:1.7">
-      ${n} de ${db.projects.length} proyectos ligados a Genesis${st.lastPull ? ` · última lectura ${S.fmtDate(st.lastPull, true)}` : ' · todavía no se ha leído Genesis'}
+      ${n} de ${db.projects.length} proyectos ligados a Genesis${st.workspaces?.length ? ` · workspaces: ${st.workspaces.map((w) => esc(w.name)).join(', ')}` : ''}${st.lastPull ? ` · última lectura ${S.fmtDate(st.lastPull, true)}` : ' · todavía no se ha leído Genesis'}
       ${st.pending ? `<br><span class="pill warn">${st.pending} cambios pendientes de enviar</span>` : ''}
       ${st.lastError ? `<br><span class="pill bad">Error</span> ${esc(st.lastError)}` : ''}
     </div>

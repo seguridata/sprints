@@ -230,14 +230,65 @@ test('key sin permiso para crear proyectos: el proyecto se queda en el portal si
   assert.equal(g.tasks.length, 4);
 });
 
-test('si no encuentra el workspace de innovación, el error lista los que ve la key', async () => {
-  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ data: { workspaces: [
-    { id: 'ws-a', name: 'Ventas', role: 'owner' }, { id: 'ws-b', role: 'editor', ownerName: 'Laura' },
-  ] } }) });
+test('sin workspace "innova", sincroniza todos los que ve la key y recuerda el de cada proyecto', async () => {
+  const data = {
+    'ws-principal': { projects: [{ id: 'gp1', name: 'PORTAL CLIENTES', stages: STAGES }], tasks: [{ id: 'gt1', projectId: 'gp1', title: 'Login', status: 'in_progress', stage: 'development', archived: false }] },
+    'ws-agentes': { projects: [{ id: 'gp2', name: 'AGENTE DE VENTAS', stages: STAGES }], tasks: [{ id: 'gt2', projectId: 'gp2', title: 'Prompt base', status: 'todo', stage: 'planning', archived: false }] },
+  };
+  const writes = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    const s = new URL(url).pathname.replace('/api/rest/', '').split('/');
+    const M = opts.method || 'GET';
+    const ok = (d, status = 200) => ({ ok: true, status, json: async () => ({ data: d }) });
+    if (s.length === 1) return ok({ workspaces: [{ id: 'ws-principal', name: 'Principal', role: 'owner' }, { id: 'ws-agentes', name: 'Agentes AI', role: 'collaborator' }] });
+    const ws = data[s[1]];
+    if (M !== 'GET') {
+      writes.push(`${M} ${s.join('/')}`);
+      const body = JSON.parse(opts.body || '{}');
+      if (s.length === 3) { const p = { id: `new-${s[1]}`, name: body.name.toUpperCase(), stages: STAGES }; ws.projects.push(p); return ok({ project: p }, 201); }
+      return ok({ task: { id: `t-${writes.length}`, projectId: s[3], status: 'todo', archived: false, ...body } }, 201);
+    }
+    if (s.length === 3) return ok({ projects: ws.projects });
+    if (s.length === 4) return ok({ project: ws.projects.find((p) => p.id === s[3]) });
+    if (s.length === 5) return ok({ tasks: ws.tasks.filter((x) => x.projectId === s[3]) });
+    return { ok: false, status: 404, statusText: '', json: async () => ({ error: { message: 'no' } }) };
+  };
   const db = sampleDb();
-  const out = await X.syncArea(db, { push: false });
-  assert.match(out.error, /GENESIS_WORKSPACE_ID/);
-  assert.match(out.error, /Ventas \(owner\): ws-a/);
-  assert.match(out.error, /de Laura \(editor\): ws-b/);
-  assert.match(db.genesis.lastError, /ws-b/);
+  db.projects = [];
+  const out = await X.syncArea(db);
+  assert.ifError(out.error);
+  assert.deepEqual(db.genesis.workspaces.map((w) => w.name), ['Principal', 'Agentes AI']);
+  const byName = Object.fromEntries(db.projects.map((p) => [p.name, p]));
+  assert.equal(byName['PORTAL CLIENTES'].genesis.workspaceId, 'ws-principal');
+  assert.equal(byName['AGENTE DE VENTAS'].genesis.workspaceId, 'ws-agentes');
+  assert.equal(byName['AGENTE DE VENTAS'].tasks[0].title, 'Prompt base');
+  // Un cambio en el portal se escribe en el workspace de ese proyecto
+  byName['AGENTE DE VENTAS'].tasks[0].title = 'Prompt base v2';
+  await X.syncArea(db, { pull: false });
+  assert.ok(writes.some((w) => w.startsWith('PATCH workspaces/ws-agentes/projects/gp2/tasks/gt2')), writes.join(' | '));
+  // Un proyecto nuevo del portal se crea en el primer workspace
+  db.projects.push({ id: 'pn', name: 'Nuevo', startDate: '2026-12-07', sprintWeeks: 2, priority: 3, members: [], status: 'activo', tasks: [] });
+  await X.syncArea(db, { pull: false });
+  assert.ok(writes.includes('POST workspaces/ws-principal/projects'), writes.join(' | '));
+  assert.equal(db.projects.find((p) => p.id === 'pn').genesis.workspaceId, 'ws-principal');
+});
+
+test('GENESIS_WORKSPACE_IDS fija los workspaces y su orden', async () => {
+  process.env.GENESIS_WORKSPACE_IDS = 'ws-b, ws-a';
+  try {
+    globalThis.fetch = async (url) => {
+      const s = new URL(url).pathname.replace('/api/rest/', '').split('/');
+      const ok = (d) => ({ ok: true, status: 200, json: async () => ({ data: d }) });
+      if (s.length === 1) return ok({ workspaces: [{ id: 'ws-a', name: 'A', role: 'owner' }, { id: 'ws-b', name: 'B', role: 'owner' }, { id: 'ws-c', name: 'C', role: 'owner' }] });
+      return ok({ projects: [] });
+    };
+    const db = sampleDb();
+    db.projects = [];
+    const out = await X.syncArea(db, { push: false });
+    assert.ifError(out.error);
+    assert.deepEqual(db.genesis.workspaces.map((w) => w.id), ['ws-b', 'ws-a']);
+    assert.equal(db.genesis.workspaceId, 'ws-b');
+  } finally {
+    delete process.env.GENESIS_WORKSPACE_IDS;
+  }
 });
